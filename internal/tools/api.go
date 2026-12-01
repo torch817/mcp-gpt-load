@@ -339,9 +339,9 @@ func (a *API) guardMultipartTargets(mp *client.Multipart) error {
 }
 
 // guardBodyTargets validates every outbound destination carried in a request
-// body: proxy objects, a top-level url, and group params carrying a base URL.
-// It runs for every operation, not only probes, because ordinary mutations can
-// also make GPT Load dial an address.
+// body: proxy objects, a top-level url, group params carrying a base URL, and the
+// rc.67 global settings proxy_config. It runs for every operation, not only
+// probes, because ordinary mutations can also make GPT Load dial an address.
 func (a *API) guardBodyTargets(body any) error {
 	if body == nil {
 		return nil
@@ -354,8 +354,9 @@ func (a *API) guardBodyTargets(body any) error {
 		Proxy *struct {
 			URL string `json:"url"`
 		} `json:"proxy"`
-		URL    string         `json:"url"`
-		Params map[string]any `json:"params"`
+		URL      string         `json:"url"`
+		Params   map[string]any `json:"params"`
+		Settings map[string]any `json:"settings"`
 	}
 	_ = json.Unmarshal(raw, &carriers)
 	if carriers.Proxy != nil && carriers.Proxy.URL != "" {
@@ -373,7 +374,34 @@ func (a *API) guardBodyTargets(body any) error {
 			return err
 		}
 	}
+	if proxyURL, ok := settingsProxyTarget(carriers.Settings); ok {
+		if err := a.Policy.CheckTarget(proxyURL); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// settingsProxyTarget returns the rc.67 global outbound-proxy URL carried by a
+// settings document. rc.67 types proxy_config as outboundproxy.Config
+// ({mode, url, proxy_id}); a custom URL is the only destination in that shape.
+// proxy_id references a managed proxy entity and carries no URL here; that
+// entity's own URL is guarded when it is written. Nothing else in the settings
+// document is treated as a destination.
+func settingsProxyTarget(settings map[string]any) (string, bool) {
+	raw, ok := settings["proxy_config"]
+	if !ok || raw == nil {
+		return "", false
+	}
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	u, ok := obj["url"].(string)
+	if !ok || strings.TrimSpace(u) == "" {
+		return "", false
+	}
+	return u, true
 }
 
 func (a *API) clampQuery(q url.Values) {

@@ -95,9 +95,17 @@ type Server struct {
 	nextID   uint64
 	// FailOnce maps "METHOD path-prefix" to a status/code injected once.
 	FailOnce map[string]int
+	// FailQueue maps "METHOD path" to statuses injected in order, one per
+	// request, before the normal handler runs. It models an exhausted retry.
+	FailQueue map[string][]int
+	// RawOnce maps "METHOD path" to a raw body returned once with HTTP 200, so a
+	// test can exercise a success-status response with an unusable document.
+	RawOnce map[string]string
 	// DropAfterCommit makes the next matching mutation apply and then close the
 	// connection without a response (timeout-after-commit simulation).
 	DropOnce map[string]bool
+	// DropTimes drops the next N matching requests without a response.
+	DropTimes map[string]int
 	// FailReads makes the next N GETs on a path fail with 503.
 	FailReads map[string]int
 	Usage     *UsageFixture
@@ -131,7 +139,10 @@ func New() *Server {
 		idem:      map[string]stored{},
 		nextID:    100,
 		FailOnce:  map[string]int{},
+		FailQueue: map[string][]int{},
+		RawOnce:   map[string]string{},
 		DropOnce:  map[string]bool{},
+		DropTimes: map[string]int{},
 		FailReads: map[string]int{},
 		stageID:   0,
 		Usage: &UsageFixture{
@@ -165,6 +176,23 @@ func (s *Server) Seed() *Server {
 	s.Proxies[30] = &Proxy{ID: 30, Name: "egress", URL: "http://user:pass@proxy.example.test:3128", DisplayURL: "http://proxy.example.test:3128", Enabled: true}
 	s.nextID = 100
 	return s
+}
+
+type Record struct {
+	Method string
+	Path   string
+	Query  string
+}
+
+// Recorded returns a synchronized snapshot of the requests the fake received.
+func (s *Server) Recorded() []Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Record, len(s.Requests))
+	for i, r := range s.Requests {
+		out[i] = Record{Method: r.Method, Path: r.Path, Query: r.Query}
+	}
+	return out
 }
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +235,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 
 	if status, ok := s.takeFailure(r.Method + " " + path); ok {
 		writeErr(w, status, "INJECTED_FAILURE", "injected failure")
+		return
+	}
+	if status, ok := s.takeQueuedFailure(r.Method + " " + path); ok {
+		writeErr(w, status, "INJECTED_FAILURE", "injected failure")
+		return
+	}
+	if raw, ok := s.takeRaw(r.Method + " " + path); ok {
+		writeRaw(w, 200, []byte(raw))
 		return
 	}
 
@@ -1035,11 +1071,45 @@ func (s *Server) takeFailure(key string) (int, bool) {
 	return status, ok
 }
 
+func (s *Server) takeQueuedFailure(key string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	queue := s.FailQueue[key]
+	if len(queue) == 0 {
+		return 0, false
+	}
+	status := queue[0]
+	if len(queue) == 1 {
+		delete(s.FailQueue, key)
+	} else {
+		s.FailQueue[key] = queue[1:]
+	}
+	return status, true
+}
+
+func (s *Server) takeRaw(key string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, ok := s.RawOnce[key]
+	if ok {
+		delete(s.RawOnce, key)
+	}
+	return raw, ok
+}
+
 func (s *Server) dropRequest(key string) bool {
 	s.dropMu.Lock()
 	defer s.dropMu.Unlock()
 	if s.DropOnce[key] {
 		delete(s.DropOnce, key)
+		return true
+	}
+	if n := s.DropTimes[key]; n > 0 {
+		if n == 1 {
+			delete(s.DropTimes, key)
+		} else {
+			s.DropTimes[key] = n - 1
+		}
 		return true
 	}
 	return false

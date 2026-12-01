@@ -49,9 +49,12 @@ gpt-load-mcp artifact get <id> --config /etc/gpt-load-mcp/config.json
 ### Plans and the journal
 
 A change-set plan stores typed steps: ids, targets, the operation body and the
-expected-before fingerprint. It is not a secret store. The check is narrow and
-fail-closed: a step body is refused at preview, and the store refuses again, when it
-contains
+expected-before fingerprint. It is not a secret store. A step that overwrites an
+existing object is refused at preview when its expected-before read fails or yields
+no usable document (`PRECONDITION_READ_FAILED`), and apply refuses such a plan when
+the fingerprint is missing (`PRECONDITION_UNAVAILABLE`); a create step has no earlier
+object and needs no fingerprint. The store check is narrow and fail-closed: a step
+body is refused at preview, and the store refuses again, when it contains
 
 * a URL with userinfo in any string (proxy credentials, group `base_url`,
   `proxy_config` objects, `params` and `overrides` alike), or
@@ -99,7 +102,8 @@ who steals the `AUTH_KEY` and calls GPT Load directly.
 ## Outbound destination policy
 
 URLs that GPT Load will dial on our behalf (proxy URL, proxy test URL, group params
-that carry a base URL, auth stage proxy) are checked before the call:
+that carry a base URL, auth stage proxy, and the rc.67 global settings
+`proxy_config.url`) are checked before the call:
 
 * schemes: `http`, `https`, `socks5`, `socks5h`;
 * cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`,

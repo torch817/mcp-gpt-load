@@ -242,7 +242,7 @@ func (a *API) changePreview(ctx context.Context, in ChangePreviewIn) (ChangePlan
 	if !plan.Reversible {
 		out.Warnings = append(out.Warnings, "the plan contains irreversible steps (deletes); this server cannot roll them back")
 	}
-	out.Warnings = append(out.Warnings, "preview recorded expected-before fingerprints when readable; upstream has no CAS, so a concurrent panel edit can still win")
+	out.Warnings = append(out.Warnings, "preview recorded the expected-before fingerprint read at plan time; upstream has no CAS, so a concurrent panel edit can still win")
 	return out, nil
 }
 
@@ -264,14 +264,12 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		}
 		upstreamOp = "control.groups.settings.update"
 		target = "group:" + itoa64(int64(step.GroupID))
-		fingerprint = a.groupFingerprint(ctx, instanceID, step.GroupID)
 	case "group_channel_update":
 		if step.GroupID == 0 || step.ChannelID == "" {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: group_id and channel_id are required", index)
 		}
 		upstreamOp = "control.groups.channel.update"
 		target = "group:" + itoa64(int64(step.GroupID)) + "/channel"
-		fingerprint = a.groupFingerprint(ctx, instanceID, step.GroupID)
 	case "group_models_update":
 		if step.GroupID == 0 || step.Models == nil {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: group_id and models are required", index)
@@ -281,7 +279,6 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		}
 		upstreamOp = "control.groups.models.update"
 		target = "group:" + itoa64(int64(step.GroupID)) + "/models"
-		fingerprint = a.groupFingerprint(ctx, instanceID, step.GroupID)
 	case "group_create":
 		if step.ConfirmName == "" || step.ChannelID == "" || step.ConnectionType == "" {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: name, channel_id and connection_type are required", index)
@@ -301,7 +298,6 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		upstreamOp = "control.groups.delete"
 		target = "group:" + itoa64(int64(step.GroupID))
 		irreversible = true
-		fingerprint = a.groupFingerprint(ctx, instanceID, step.GroupID)
 	case "credential_update":
 		if step.GroupID == 0 || step.CredentialID == 0 {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: group_id and credential_id are required", index)
@@ -385,9 +381,27 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		}
 		upstreamOp = "control.settings.update"
 		target = "settings:global"
-		fingerprint = a.settingsFingerprint(ctx, instanceID)
+		if proxyURL, ok := settingsProxyTarget(step.Settings); ok {
+			if err := a.Policy.CheckTarget(proxyURL); err != nil {
+				return view, "", "", false, "", err
+			}
+		}
 	default:
 		return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: unknown op %q", index, step.Op)
+	}
+	// Every op that overwrites an existing object records an expected-before
+	// fingerprint. A read that fails, or yields no usable document, refuses the
+	// preview instead of recording an empty hash that apply would skip.
+	if requiresExpectedBefore(step.Op) {
+		var fpErr error
+		if step.Op == "settings_update" {
+			fingerprint, fpErr = a.settingsFingerprint(ctx, instanceID)
+		} else {
+			fingerprint, fpErr = a.groupFingerprint(ctx, instanceID, step.GroupID)
+		}
+		if fpErr != nil {
+			return view, "", "", false, "", previewFingerprintError(index, step.Op, fpErr)
+		}
 	}
 	view.Target = target
 	view.Irreversible = irreversible
@@ -430,20 +444,49 @@ func rejectCredentialShapes(index int, step ChangeStep) error {
 	return nil
 }
 
-func (a *API) groupFingerprint(ctx context.Context, instanceID string, groupID uint64) string {
-	env, err := a.read(ctx, instanceID, "control.groups.settings.get", map[string]string{"group_id": itoa64(int64(groupID))}, nil)
-	if err != nil {
-		return ""
+// requiresExpectedBefore reports whether an op overwrites an object it can
+// fingerprint. These ops must carry a non-empty expected-before value; a plan
+// without one (legacy or hand-edited) is refused at apply. Creates and ops
+// with no fingerprint source are exempt: there is no earlier object to lose.
+func requiresExpectedBefore(op string) bool {
+	switch op {
+	case "group_settings_update", "group_channel_update", "group_models_update", "group_delete", "settings_update":
+		return true
 	}
-	return documentFingerprint(env.RawData())
+	return false
 }
 
-func (a *API) settingsFingerprint(ctx context.Context, instanceID string) string {
+// previewFingerprintError refuses a preview whose expected-before read failed,
+// so a plan can never be recorded without the precondition it needs.
+func previewFingerprintError(index int, op string, err error) error {
+	readCode := AsToolError(err).Code
+	return &ToolError{Code: "PRECONDITION_READ_FAILED",
+		Message: "step " + itoa64(int64(index)) + ": the object could not be read to record an expected-before fingerprint, so the write could only apply blind; nothing was planned",
+		Details: mustJSON(map[string]string{"op": op, "read_error": readCode})}
+}
+
+func (a *API) groupFingerprint(ctx context.Context, instanceID string, groupID uint64) (string, error) {
+	env, err := a.read(ctx, instanceID, "control.groups.settings.get", map[string]string{"group_id": itoa64(int64(groupID))}, nil)
+	if err != nil {
+		return "", err
+	}
+	fp := documentFingerprint(env.RawData())
+	if fp == "" {
+		return "", toolErr("PRECONDITION_UNAVAILABLE", "the group settings read returned no usable document to fingerprint")
+	}
+	return fp, nil
+}
+
+func (a *API) settingsFingerprint(ctx context.Context, instanceID string) (string, error) {
 	env, err := a.read(ctx, instanceID, "control.settings.get", nil, nil)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return fingerprintOf(env.RawData(), "values")
+	fp := fingerprintOf(env.RawData(), "values")
+	if fp == "" {
+		return "", toolErr("PRECONDITION_UNAVAILABLE", "the global settings read returned no values document to fingerprint")
+	}
+	return fp, nil
 }
 
 type ChangeApplyIn struct {
@@ -599,10 +642,15 @@ func (a *API) durationContext(ctx context.Context) (context.Context, context.Can
 }
 
 // checkExpectedBefore re-reads the object a step will overwrite and compares it
-// with the fingerprint recorded at preview time. A read that fails or produces
-// no fingerprint is unknown, so the write is refused rather than applied blind.
+// with the fingerprint recorded at preview time. Ops that overwrite an existing
+// object must carry that fingerprint: a plan without one (legacy, hand-edited or
+// malformed) is refused rather than applied blind. A read that fails or produces
+// no fingerprint is unknown, so the write is refused too.
 func (a *API) checkExpectedBefore(ctx context.Context, instanceID string, step journal.PlanStep) error {
 	if step.ExpectedBefore == "" {
+		if requiresExpectedBefore(step.Op) {
+			return toolErr("PRECONDITION_UNAVAILABLE", "step %d (%s) has no expected-before fingerprint; refusing a plan that could only apply blind (create a new preview)", step.Index, step.Op)
+		}
 		return nil
 	}
 	got, err := a.fingerprintForStep(ctx, instanceID, step)

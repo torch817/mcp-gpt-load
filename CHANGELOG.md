@@ -5,7 +5,12 @@
 * Change sets: a cancelled plan is terminal and can no longer be applied; apply
   re-reads the target and refuses with `PRECONDITION_FAILED` when the
   expected-before fingerprint recorded at preview no longer matches, and a failed
-  preflight read means unknown rather than a blind write.
+  preflight read means unknown rather than a blind write. A preview whose
+  expected-before read fails (403/429, exhausted 5xx or timeout, or an unusable
+  document) is now refused with `PRECONDITION_READ_FAILED` and writes no plan, and
+  apply refuses a plan that lacks the fingerprint such an op requires
+  (`PRECONDITION_UNAVAILABLE`) instead of skipping the comparison. Create steps
+  keep no precondition.
 * Change sets: a step whose URL carries userinfo is refused at preview, so a proxy
   credential is never written into a plan file. Same for any step body that nests a
   URL with userinfo (`proxy`, `params.base_url`, settings `proxy_config`) or a
@@ -23,8 +28,8 @@
   rate-limit, timeout and 5xx failures report `unknown`. A plan that was only
   reconciled is no longer reported as `applied`.
 * The outbound destination policy now runs for every request body (proxy objects,
-  top-level `url`, group `params.base_url`) and for multipart proxy fields, not
-  only probe operations.
+  top-level `url`, group `params.base_url`, and the rc.67 global settings
+  `proxy_config.url`) and for multipart proxy fields, not only probe operations.
 * `gptload_change_preview` validates the rc.67 group model document, so a
   `group_create`/`group_models_update` step cannot pass preview and fail on apply.
 * `limits.max_duration_ms` bounds plan apply and multi-page scans, and is reported
