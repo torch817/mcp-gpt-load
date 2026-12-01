@@ -71,14 +71,21 @@ never reported as success.
 
 ## Required input fields (verified rc.67)
 
-The tool schemas encode the requirements rc.67 actually enforces; a request that
-violates them is refused before any upstream call. Schema violations surface as a
-JSON-RPC error (`-32602`), handler-level violations as a tool result with code
-`INVALID_PARAMETER`; either way the request never reaches upstream.
+The tool schemas encode most of what rc.67 enforces; a request that violates them is
+refused before any upstream call. The go-sdk reports an input-schema violation as a
+normal `tools/call` result that sets `isError: true` and carries a text message such as
+`validating "arguments": validating root: required: missing properties: ["models"]`;
+it is not a JSON-RPC `error` object and has no JSON-RPC error code.
+Handler-level violations are also `isError: true`, with a JSON body carrying a stable
+code such as `INVALID_PARAMETER`. Either way the request never reaches upstream. Both
+surfaces are pinned by `tests/stdio.TestGroupModelsUpdateErrorEnvelope`.
 
 * `POST /api/groups` (`gptload_group_create`)
-  * `models` is **required** and must be an array (an empty array is valid). rc.67
-    rejects a body without it (`internal/control/group_create.go`).
+  * `models` is **required** and must be a non-null array (an empty array is valid).
+    The emitted schema types it as `["null","array"]` because the Go field is a
+    slice, so `null` passes schema validation and is refused by the handler with
+    `INVALID_PARAMETER`. rc.67 rejects a body without it
+    (`internal/control/group_create.go`).
   * Every model entry requires a non-empty `id` and an explicit `alias_enabled`
     boolean; unknown entry fields are rejected. When `alias_enabled` is true the
     `alias` must be non-empty (`internal/control/group_write.go`).
@@ -90,9 +97,11 @@ JSON-RPC error (`-32602`), handler-level violations as a tool result with code
   * `name` is optional upstream (a channel-derived default is used); this server
     asks for it explicitly so the created group is addressable.
 * `PUT /api/groups/:id/models` (`gptload_group_models_update`)
-  * `models` is the **full replacement document** and is required; it must be an
-    array (an empty array clears the document). rc.67 rejects a missing or `null`
-    value (`internal/control/group_write.go`, `group_models.go`).
+  * `models` is the **full replacement document** and is required; it must be a
+    non-null array (an empty array clears the document). The emitted schema types it
+    as `["null","array"]` because the Go field is a slice, so `null` passes schema
+    validation and is refused by the handler with `INVALID_PARAMETER`. rc.67 rejects
+    a missing or `null` value (`internal/control/group_write.go`, `group_models.go`).
   * Each entry is decoded with unknown fields disallowed and must carry a non-empty
     `id` and an explicit `alias_enabled`. When `alias_enabled` is true, `alias`
     must be non-empty; when it is false, `alias` is dropped, not stored.

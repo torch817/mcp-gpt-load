@@ -811,6 +811,83 @@ func TestGroupModelsUpdateContract(t *testing.T) {
 	}
 }
 
+// TestGroupModelsUpdateErrorEnvelope pins the observed MCP error surfaces for
+// PUT /api/groups/:id/models. The go-sdk answers an input-schema violation
+// with a normal tools/call result (isError=true, no JSON-RPC error object or
+// code); a null models value passes the emitted ["null","array"] schema and is
+// refused by the handler with INVALID_PARAMETER. Neither form reaches upstream.
+func TestGroupModelsUpdateErrorEnvelope(t *testing.T) {
+	fake := fakeapi.New().Seed()
+	defer fake.Close()
+	bin := buildBinary(t)
+	s := startSession(t, bin, writeConfig(t, t.TempDir(), fake.URL, "operator"), fake.AuthKey)
+
+	init := s.call("initialize", map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "models-error-test", "version": "1"},
+	})
+	if init.Error != nil {
+		t.Fatalf("initialize error: %+v", init.Error)
+	}
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	var result struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	text := func(resp response) string {
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			t.Fatalf("tools/call result: %v", err)
+		}
+		if len(result.Content) == 0 {
+			t.Fatalf("tools/call result has no content: %s", resp.Result)
+		}
+		return result.Content[0].Text
+	}
+
+	// A schema violation is an isError result, not a JSON-RPC error object.
+	resp := s.call("tools/call", map[string]any{
+		"name":      "gptload_group_models_update",
+		"arguments": map[string]any{"group_id": 1},
+	})
+	if resp.Error != nil {
+		t.Fatalf("input-schema violation must not be a JSON-RPC error: %+v", resp.Error)
+	}
+	msg := text(resp)
+	if !result.IsError {
+		t.Fatalf("input-schema violation must set isError=true: %s", resp.Result)
+	}
+	if !strings.Contains(msg, "validating") || !strings.Contains(msg, "models") {
+		t.Fatalf("input-schema violation must name the SDK validation failure: %s", msg)
+	}
+	if strings.Contains(msg, "INVALID_PARAMETER") {
+		t.Fatalf("input-schema violation must not carry a handler code: %s", msg)
+	}
+
+	// null passes the emitted ["null","array"] schema and is refused by the handler.
+	resp = s.call("tools/call", map[string]any{
+		"name":      "gptload_group_models_update",
+		"arguments": map[string]any{"group_id": 1, "models": nil},
+	})
+	if resp.Error != nil {
+		t.Fatalf("null models must pass schema validation: %+v", resp.Error)
+	}
+	msg = text(resp)
+	if !result.IsError {
+		t.Fatalf("null models must set isError=true: %s", resp.Result)
+	}
+	if !strings.Contains(msg, "INVALID_PARAMETER") || !strings.Contains(msg, "models is required by rc.67") {
+		t.Fatalf("null models must be refused by the handler: %s", msg)
+	}
+
+	if n := fake.RequestCount("PUT", "/api/groups/1/models"); n != 0 {
+		t.Fatalf("refused models documents reached upstream %d times", n)
+	}
+}
+
 // TestProtocolVersionNegotiation pins the MCP protocol versions this server
 // negotiates: the go-sdk echoes any supported legacy value and falls back to
 // 2025-11-25 for an unknown or newer request instead of failing the handshake.
