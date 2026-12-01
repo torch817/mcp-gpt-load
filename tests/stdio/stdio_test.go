@@ -332,6 +332,87 @@ func TestHandshakeToolsListAndCall(t *testing.T) {
 	}
 }
 
+func TestResourcesAndPromptsOverStdio(t *testing.T) {
+	fake := fakeapi.New().Seed()
+	defer fake.Close()
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	cfgPath := writeConfig(t, dir, fake.URL, "observer")
+	s := startSession(t, bin, cfgPath, fake.AuthKey)
+
+	s.call("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "t", "version": "1"}})
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	res := s.call("resources/list", map[string]any{})
+	var resources struct {
+		Resources []struct {
+			URI  string `json:"uri"`
+			Name string `json:"name"`
+			MIME string `json:"mimeType"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal(res.Result, &resources); err != nil {
+		t.Fatal(err)
+	}
+	if len(resources.Resources) != 3 {
+		t.Fatalf("expected capabilities/health/catalog resources, got %d", len(resources.Resources))
+	}
+	for _, r := range resources.Resources {
+		if !strings.HasPrefix(r.URI, "gptload://local/") {
+			t.Fatalf("unexpected resource uri %q", r.URI)
+		}
+	}
+
+	read := s.call("resources/read", map[string]any{"uri": "gptload://local/capabilities"})
+	var readResult struct {
+		Contents []struct {
+			URI  string `json:"uri"`
+			Text string `json:"text"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(read.Result, &readResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(readResult.Contents) != 1 || !strings.Contains(readResult.Contents[0].Text, "2.0.0-rc.67") {
+		t.Fatalf("capabilities resource is not usable: %s", read.Result)
+	}
+
+	prompts := s.call("prompts/list", map[string]any{})
+	var promptList struct {
+		Prompts []struct {
+			Name string `json:"name"`
+		} `json:"prompts"`
+	}
+	if err := json.Unmarshal(prompts.Result, &promptList); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, p := range promptList.Prompts {
+		got[p.Name] = true
+	}
+	for _, want := range []string{"investigate_failure", "cost_review", "route_audit", "safe_change"} {
+		if !got[want] {
+			t.Fatalf("prompt %s is missing (got %v)", want, got)
+		}
+	}
+	prompt := s.call("prompts/get", map[string]any{
+		"name": "route_audit", "arguments": map[string]any{"model": "gpt-x", "protocol": "openai-completions"},
+	})
+	var promptResult struct {
+		Messages []struct {
+			Content struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(prompt.Result, &promptResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(promptResult.Messages) == 0 || !strings.Contains(promptResult.Messages[0].Content.Text, "gpt-x") {
+		t.Fatalf("prompt rendering failed: %s", prompt.Result)
+	}
+}
+
 func TestUnknownVersionIsReportedOverStdio(t *testing.T) {
 	fake := fakeapi.New().Seed()
 	fake.Version = "9.9.9"

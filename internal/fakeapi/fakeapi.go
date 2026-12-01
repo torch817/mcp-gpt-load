@@ -100,6 +100,7 @@ type Server struct {
 	FailReads map[string]int
 	Usage     *UsageFixture
 	dropMu    sync.Mutex
+	stageID   int
 }
 
 type UsageFixture struct {
@@ -130,6 +131,7 @@ func New() *Server {
 		FailOnce:  map[string]int{},
 		DropOnce:  map[string]bool{},
 		FailReads: map[string]int{},
+		stageID:   0,
 		Usage: &UsageFixture{
 			RequestCount: 120, SuccessCount: 114, FailureCount: 6, TotalTokens: 987654321,
 			OutputTokens: 12345678, CostNano: "123456789012345678901", UsageMissing: 3,
@@ -207,6 +209,42 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 
 	switch {
+	case path == "/credential-stages/authorizations" && r.Method == "POST":
+		s.stageID++
+		writeData(w, map[string]any{
+			"stage_id": "stage-" + strconv.Itoa(s.stageID), "status": "pending", "channel_id": gjson(body, "channel_id"),
+			"expires_at_ms":    time.Now().Add(10 * time.Minute).UnixMilli(),
+			"poll_interval_ms": 5000, "next_poll_at_ms": time.Now().Add(5 * time.Second).UnixMilli(),
+			"verification_uri": "https://provider.example.test/device",
+			"user_code":        "ABCD-1234", "redirect_uri": "http://127.0.0.1:9/callback",
+		})
+	case path == "/credential-stages/import" && r.Method == "POST":
+		writeData(w, map[string]any{"stage_id": "stage-import", "status": "pending"})
+	case path == "/credential-stages/import-batch" && r.Method == "POST":
+		writeData(w, map[string]any{"stage_ids": []string{"stage-import-1"}, "status": "pending"})
+	case strings.HasPrefix(path, "/credential-stages/"):
+		rest := strings.TrimPrefix(path, "/credential-stages/")
+		parts := strings.Split(rest, "/")
+		stageID := parts[0]
+		switch {
+		case len(parts) == 1 && r.Method == "GET":
+			writeData(w, map[string]any{"stage_id": stageID, "status": "pending", "channel_id": "openai",
+				"expires_at_ms":    time.Now().Add(10 * time.Minute).UnixMilli(),
+				"poll_interval_ms": 5000, "next_poll_at_ms": time.Now().Add(5 * time.Second).UnixMilli(),
+				"verification_uri": "https://provider.example.test/device", "user_code": "ABCD-1234"})
+		case len(parts) == 1 && r.Method == "DELETE":
+			writeData(w, map[string]any{"stage_id": stageID, "status": "cancelled"})
+		case parts[1] == "device-poll" && r.Method == "POST":
+			writeData(w, map[string]any{"stage_id": stageID, "status": "pending", "next_poll_at_ms": time.Now().Add(time.Minute).UnixMilli()})
+		case parts[1] == "oauth-callback" && r.Method == "POST":
+			if gjson(body, "callback_url") == "" {
+				writeErr(w, 422, "VALIDATION_FAILED", "callback_url is required")
+				return
+			}
+			writeData(w, map[string]any{"stage_id": stageID, "status": "completed", "credential_id": 77})
+		default:
+			writeErr(w, 404, "ROUTE_NOT_FOUND", "no such stage route")
+		}
 	case path == "/system/info" && r.Method == "GET":
 		writeData(w, map[string]any{"version": s.Version, "deployment": map[string]any{"instance_mode": "single", "database": "sqlite", "distribution": "single_binary"}, "data_dir": "/var/lib/gpt-load", "auth_key": map[string]any{"source": "env"}, "encryption": map[string]any{"enabled": true, "source": "env"}})
 	case path == "/auth/session" && r.Method == "GET":
@@ -292,6 +330,36 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 		writeData(w, map[string]any{"groups": []any{}, "credentials": []any{}, "global": false})
 	case path == "/proxies/batch" && r.Method == "POST":
 		writeDataEmpty(w)
+	case strings.HasPrefix(path, "/proxies/"):
+		rest := strings.TrimPrefix(path, "/proxies/")
+		parts := strings.Split(rest, "/")
+		id, _ := strconv.ParseUint(parts[0], 10, 64)
+		s.mu.Lock()
+		proxy, ok := s.Proxies[id]
+		s.mu.Unlock()
+		if !ok {
+			writeErr(w, 404, "NOT_FOUND", "proxy not found")
+			return
+		}
+		switch {
+		case len(parts) == 2 && parts[1] == "reveal" && r.Method == "POST":
+			writeData(w, map[string]any{"id": proxy.ID, "name": proxy.Name, "url": proxy.URL})
+		case len(parts) == 2 && parts[1] == "test" && r.Method == "POST":
+			writeData(w, map[string]any{"ok": true, "status_code": 200, "duration_ms": 12})
+		case len(parts) == 1 && r.Method == "PUT":
+			var payload struct {
+				Name string `json:"name"`
+				URL  string `json:"url"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			s.mu.Lock()
+			proxy.Name = payload.Name
+			proxy.URL = payload.URL
+			s.mu.Unlock()
+			writeData(w, map[string]any{"id": proxy.ID})
+		default:
+			writeErr(w, 404, "ROUTE_NOT_FOUND", "no such proxy route")
+		}
 	case path == "/settings" && r.Method == "GET":
 		s.mu.Lock()
 		values := map[string]any{}

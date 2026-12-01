@@ -65,6 +65,25 @@ func newHarness(t *testing.T, role config.Role, allowUnapproved bool) *harness {
 	return &harness{api: api, fake: fake, artRoot: artRoot, stateDir: stateDir}
 }
 
+// withSecondInstance adds a second fake target ("mirror") to the harness so
+// multi-instance flows (migration) can be exercised.
+func (h *harness) withSecondInstance(t *testing.T) *fakeapi.Server {
+	t.Helper()
+	second := fakeapi.New().Seed()
+	t.Cleanup(second.Close)
+	t.Setenv("GPTLOAD_FAKE_KEY_2", second.AuthKey)
+	h.api.Config.Instances = append(h.api.Config.Instances, config.InstanceConfig{
+		ID: "mirror", BaseURL: second.URL, AuthKeyEnv: "GPTLOAD_FAKE_KEY_2", AllowInsecureHTTP: true,
+	})
+	// Rebuild the manager with both instances; the original client keeps working.
+	merged, err := instances.New(h.api.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.api.Instances = merged
+	return second
+}
+
 func (h *harness) ctx() context.Context { return context.Background() }
 
 // mustOK is curried so a two-value call can be passed as the whole argument
