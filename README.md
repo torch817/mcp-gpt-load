@@ -15,15 +15,18 @@ English · [Русский](README.ru.md)
 [![MCP protocol](https://img.shields.io/badge/MCP%20protocol-2024--11--05%20%E2%80%A6%202025--11--25-blue)](docs/compatibility.md)
 [![status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange)](#safety-model)
 
-> **Experimental (pre-1.0).** This is not production-ready software and it has not been
-> independently security-audited. The code published at this commit has known safety
-> defects: **a cancelled change plan can still be applied**, **a direct write whose
-> response is lost can be retried and create a duplicate**, and **outbound destination
-> validation is incomplete** (for example, some Azure OpenAI endpoint forms are not
-> covered, and public hostnames are not resolved before use). Start with
-> `policy.role: "observer"` against a test gateway. Do not give an autonomous agent an
-> `operator` or `admin` role, and do not enable `policy.allow_unapproved_apply`. Do
-> not assume any of these defects is fixed in the published commit.
+> **Experimental (pre-1.0).** This is not production-ready software, and it has had no
+> external security audit or certification. The defects listed below were found by an
+> internal, independent review of this repository. The code published at this commit has
+> known safety defects: **a cancelled change plan can still be applied**, **applying an
+> approved plan does not compare the fingerprints recorded at preview and can overwrite a
+> concurrent edit**, **reconcile can report a group or credential as deleted on a failed
+> read**, **a direct write whose response is lost can be retried and create a duplicate**,
+> and **outbound destination validation is incomplete** (for example, some Azure OpenAI
+> endpoint forms are not covered, and public hostnames are not resolved before use). Start
+> with `policy.role: "observer"` against a test gateway. Do not give an autonomous agent an
+> `operator` or `admin` role, and do not enable `policy.allow_unapproved_apply`. Do not
+> assume any of these defects is fixed in the published commit.
 
 > **Pinned to GPT-Load `v2.0.0-rc.67`.** Upstream has since published `v2.0.0-rc.68`.
 > Against any other version this server stays **read-only**: writes, probes and secret
@@ -136,7 +139,7 @@ name. Prompts are text guidance; they are not a policy or an approval mechanism.
 | `cost_review` | "Review the last 24 hours of spend: which group and model drive it, and where is usage data missing?" | `gptload_usage_summary`, then `gptload_usage_compare` against the preceding window |
 | `route_audit` | "Why is `gpt-4.1` not routable for access key 3 right now?" | `gptload_route_inspect`, `gptload_route_matrix` |
 | `investigate_failure` | "Investigate request `<id>`: log facts first, hypotheses second." | `gptload_request_diagnose` (with `gptload_logs_list` / `gptload_log_get` for raw records) |
-| `safe_change` | "Disable group 7 until tomorrow morning — preview it, then wait for my approval." | `gptload_change_preview` → local `approve` → `gptload_change_apply` → `gptload_operation_reconcile` |
+| `safe_change` | "Disable group 7 — preview it, then wait for my approval. It stays disabled until it is explicitly re-enabled; there is no scheduler." | `gptload_change_preview` → local `approve` → `gptload_change_apply` → `gptload_operation_reconcile` |
 
 A read the agent can do on its own. This is a trimmed result of `gptload_groups_list`
 against the fake API fixture (synthetic data):
@@ -221,16 +224,21 @@ provider quota), and `secret_export` (the payload never enters model context).
 - **No hidden side channels.** No shell, no database access, no service restarts, no
   browser automation, no implicit background jobs. Every network call is a documented
   GPT-Load route and is labelled with its effect.
-- **Multi-step changes are plans.** `change_preview` records expected-before fingerprints
-  and returns a `plan_id`; `change_apply` refuses without an approval recorded on this
-  host (`APPROVAL_REQUIRED`) unless `policy.allow_unapproved_apply` is set, refuses when
-  the target changed (`PRECONDITION_FAILED`), and writes a journal entry before each
-  step. Reconcile treats only a `NOT_FOUND` readback as proof of absence.
+- **Multi-step changes are plans, not transactions.** `change_preview` records
+  expected-before fingerprints for readable targets and returns a `plan_id`;
+  `change_apply` refuses without an approval recorded on this host (`APPROVAL_REQUIRED`)
+  unless `policy.allow_unapproved_apply` is set, and writes a journal entry before each
+  step. It does **not** compare the recorded fingerprints here: applying an approved plan
+  re-sends its stored steps without noticing that the target changed since preview. Only the
+  direct group-settings and global-settings update tools accept an optional
+  `expected_fingerprint` and refuse a stale write with `PRECONDITION_FAILED`; that is a
+  read-then-write, not an atomic guarantee. Reconcile reports what a readback showed, not
+  proof of absence — see the known defects.
 - **Direct writes are role-gated, not plan-gated.** Single-call mutation tools
   (create/update/delete a group, credential, proxy, access key or price) execute
   immediately at the configured role with no approval step, and those calls are **not**
-  written to the MCP journal. The journal covers plan approval, plan steps and
-  reconciles only. If you need a recorded approval for every change, use change sets
+  written to the MCP journal. The journal covers plan approval, cancellation, plan steps
+  and reconciles only. If you need a recorded approval for every change, use change sets
   instead of direct mutations.
 - **Config parsing fails closed.** Unknown config keys are rejected, a typo cannot
   silently disable a safety setting, and an unknown upstream version blocks writes
@@ -245,9 +253,20 @@ provider quota), and `secret_export` (the payload never enters model context).
   stable idempotency key. Retrying it can create a duplicate write.
 - Outbound destination validation is incomplete. It does not resolve public hostnames
   before use, and not every Azure OpenAI endpoint form is covered.
+- Plan apply ignores the expected-before fingerprints taken at preview. `change_preview`
+  stores a fingerprint per step, but `change_apply` never sends it: an approved plan
+  re-applies the stored step values regardless of the target's current state, so an edit
+  made after preview to the same fields is lost. The optional `expected_fingerprint` guard
+  on the direct `gptload_group_settings_update` and `gptload_settings_update` tools does
+  not apply to plans.
+- Reconcile can verify a deletion that did not happen. For `group_delete` and
+  `credential_delete`, `gptload_operation_reconcile` reports a verified absence on **any**
+  error from the group or credential readback — 403, 429, 503 and timeouts included, not
+  only `NOT_FOUND`. Read the resource yourself before treating a deletion as confirmed.
 
-These are defects in the code published at this commit. Do not treat cancellation, the
-journal or the destination check as a complete safety control in this build.
+These are defects in the code published at this commit. Do not treat cancellation, plan
+approval, the journal, the destination check or a reconcile verdict as a complete safety
+control in this build.
 
 ## Compatibility and status
 
