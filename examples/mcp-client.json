@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "gpt-load": {
+      "command": "/opt/gpt-load-mcp/gpt-load-mcp",
+      "args": ["serve", "--config", "/etc/gpt-load-mcp/config.json"],
+      "env": {
+        "GPTLOAD_AUTH_KEY": "set-this-in-your-secret-manager"
+      }
+    }
+  }
+}

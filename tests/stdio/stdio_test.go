@@ -1,0 +1,402 @@
+// Package stdio_test exercises the packaged binary the way a real MCP client
+// does: newline-delimited JSON-RPC over stdin/stdout against a local fake API.
+package stdio_test
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/torch817/mcp-gpt-load/internal/config"
+	"github.com/torch817/mcp-gpt-load/internal/contracts"
+	"github.com/torch817/mcp-gpt-load/internal/fakeapi"
+)
+
+func buildBinary(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "gpt-load-mcp")
+	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/gpt-load-mcp")
+	cmd.Dir = "../.."
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build failed: %v\n%s", err, out)
+	}
+	return bin
+}
+
+func writeConfig(t *testing.T, dir, baseURL, role string) string {
+	t.Helper()
+	cfg := map[string]any{
+		"instances": []map[string]any{{
+			"id": "local", "base_url": baseURL, "auth_key_env": "GPTLOAD_STDIO_KEY", "allow_insecure_http": true,
+		}},
+		"policy":    map[string]any{"role": role, "allow_unapproved_apply": false},
+		"state_dir": filepath.Join(dir, "state"),
+		"artifacts": map[string]any{"root": filepath.Join(dir, "artifacts")},
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+type session struct {
+	t      *testing.T
+	cmd    *exec.Cmd
+	stdin  *os.File
+	stdout *bufio.Reader
+	stderr *strings.Builder
+	nextID int
+}
+
+func startSession(t *testing.T, bin, configPath, authKey string) *session {
+	t.Helper()
+	cmd := exec.Command(bin, "serve", "--config", configPath)
+	cmd.Env = append(os.Environ(), "GPTLOAD_STDIO_KEY="+authKey)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &session{t: t, cmd: cmd, stdin: stdin.(*os.File), stdout: bufio.NewReaderSize(stdout, 1<<20), stderr: &stderr}
+	t.Cleanup(func() {
+		_ = s.stdin.Close()
+		done := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+		}
+		if t.Failed() {
+			t.Logf("stderr:\n%s", s.stderr.String())
+		}
+	})
+	return s
+}
+
+func (s *session) send(v any) {
+	s.t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if _, err := s.stdin.Write(append(raw, '\n')); err != nil {
+		s.t.Fatalf("write to server: %v", err)
+	}
+}
+
+type response struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (s *session) read(timeout time.Duration) response {
+	s.t.Helper()
+	type line struct {
+		text string
+		err  error
+	}
+	ch := make(chan line, 1)
+	go func() {
+		text, err := s.stdout.ReadString('\n')
+		ch <- line{text, err}
+	}()
+	select {
+	case got := <-ch:
+		if got.err != nil && got.text == "" {
+			s.t.Fatalf("reading stdout: %v", got.err)
+		}
+		text := strings.TrimSpace(got.text)
+		if !json.Valid([]byte(text)) {
+			s.t.Fatalf("stdout carried a non-JSON line (stdout must be protocol-only): %q", text)
+		}
+		var resp response
+		if err := json.Unmarshal([]byte(text), &resp); err != nil {
+			s.t.Fatalf("bad response %q: %v", text, err)
+		}
+		return resp
+	case <-time.After(timeout):
+		s.t.Fatal("timed out waiting for a response")
+	}
+	return response{}
+}
+
+func (s *session) call(method string, params any) response {
+	s.t.Helper()
+	s.nextID++
+	s.send(map[string]any{"jsonrpc": "2.0", "id": s.nextID, "method": method, "params": params})
+	return s.read(15 * time.Second)
+}
+
+func TestHandshakeToolsListAndCall(t *testing.T) {
+	fake := fakeapi.New().Seed()
+	defer fake.Close()
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	cfgPath := writeConfig(t, dir, fake.URL, "operator")
+	s := startSession(t, bin, cfgPath, fake.AuthKey)
+
+	init := s.call("initialize", map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "stdio-test", "version": "1"},
+	})
+	if init.Error != nil {
+		t.Fatalf("initialize error: %+v", init.Error)
+	}
+	var initResult struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		Capabilities    struct {
+			Tools *struct{} `json:"tools"`
+		} `json:"capabilities"`
+		ServerInfo struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"serverInfo"`
+	}
+	if err := json.Unmarshal(init.Result, &initResult); err != nil {
+		t.Fatalf("initialize result: %v (%s)", err, init.Result)
+	}
+	if initResult.ProtocolVersion != "2025-06-18" {
+		t.Fatalf("protocol version %q", initResult.ProtocolVersion)
+	}
+	if initResult.Capabilities.Tools == nil {
+		t.Fatal("server did not announce the tools capability")
+	}
+	if initResult.ServerInfo.Name != "gpt-load-mcp" {
+		t.Fatalf("server name %q", initResult.ServerInfo.Name)
+	}
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	list := s.call("tools/list", map[string]any{})
+	if list.Error != nil {
+		t.Fatalf("tools/list error: %+v", list.Error)
+	}
+	var toolsResult struct {
+		Tools []struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			InputSchema json.RawMessage `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(list.Result, &toolsResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(toolsResult.Tools) != len(contracts.Tools()) {
+		t.Fatalf("tools/list returned %d tools, registry promises %d", len(toolsResult.Tools), len(contracts.Tools()))
+	}
+	for _, tool := range toolsResult.Tools {
+		if tool.Name == "" || tool.Description == "" || len(tool.InputSchema) == 0 {
+			t.Fatalf("tool %q lacks name/description/schema", tool.Name)
+		}
+	}
+
+	call := s.call("tools/call", map[string]any{
+		"name":      "gptload_groups_list",
+		"arguments": map[string]any{"page": 1, "page_size": 20},
+	})
+	if call.Error != nil {
+		t.Fatalf("tools/call protocol error: %+v", call.Error)
+	}
+	var callResult struct {
+		IsError           bool            `json:"isError"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		Content           []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(call.Result, &callResult); err != nil {
+		t.Fatal(err)
+	}
+	if callResult.IsError {
+		t.Fatalf("tools/call returned an error result: %s", call.Result)
+	}
+	var envelope struct {
+		InstanceID string `json:"instance_id"`
+		Operation  string `json:"operation"`
+		Effect     string `json:"effect"`
+		Data       struct {
+			Items []json.RawMessage `json:"items"`
+		} `json:"data"`
+		Pagination struct {
+			Page       int64 `json:"page"`
+			TotalItems int64 `json:"total_items"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(callResult.StructuredContent, &envelope); err != nil {
+		t.Fatalf("structuredContent: %v (%s)", err, callResult.StructuredContent)
+	}
+	if envelope.InstanceID != "local" || envelope.Operation != "control.groups.list" || envelope.Effect != "read" {
+		t.Fatalf("unexpected envelope %+v", envelope)
+	}
+	if len(envelope.Data.Items) != 2 || envelope.Pagination.TotalItems != 2 {
+		t.Fatalf("unexpected groups payload %+v", envelope.Pagination)
+	}
+	if len(callResult.Content) == 0 || !strings.Contains(callResult.Content[0].Text, "control.groups.list") {
+		t.Fatal("text fallback is missing the operation id")
+	}
+
+	// Object-typed free-form documents must be accepted by the generated input
+	// schema (json.RawMessage-typed fields would have been inferred as arrays).
+	update := s.call("tools/call", map[string]any{
+		"name": "gptload_group_settings_update",
+		"arguments": map[string]any{
+			"group_id": 1,
+			"params":   map[string]any{"base_url": "https://upstream.example.test"},
+			"priority": 11,
+		},
+	})
+	var updateResult struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(update.Result, &updateResult); err != nil {
+		t.Fatal(err)
+	}
+	if updateResult.IsError {
+		t.Fatalf("object params were rejected by the input schema: %s", update.Result)
+	}
+
+	// Big integer cost must survive structuredContent exactly (no float64).
+	usage := s.call("tools/call", map[string]any{
+		"name":      "gptload_usage_summary",
+		"arguments": map[string]any{"from_ms": 1700000000000, "to_ms": 1700003600000},
+	})
+	var usageResult struct {
+		IsError           bool            `json:"isError"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(usage.Result, &usageResult); err != nil {
+		t.Fatal(err)
+	}
+	if usageResult.IsError {
+		t.Fatalf("usage summary failed: %s", usage.Result)
+	}
+	if !strings.Contains(string(usageResult.StructuredContent), `"estimated_cost_nano_usd":"123456789012345678901"`) {
+		t.Fatalf("cost was not preserved exactly: %s", usageResult.StructuredContent)
+	}
+
+	// A denied write comes back as an MCP tool error with a stable code, not as
+	// a protocol error and not as success.
+	denied := s.call("tools/call", map[string]any{
+		"name":      "gptload_group_delete",
+		"arguments": map[string]any{"group_id": 1, "confirm_name": "alpha"},
+	})
+	if denied.Error != nil {
+		t.Fatalf("denial must be a tool error, not a protocol error: %+v", denied.Error)
+	}
+	var deniedResult struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(denied.Result, &deniedResult); err != nil {
+		t.Fatal(err)
+	}
+	if !deniedResult.IsError {
+		t.Fatalf("observer delete must fail: %s", denied.Result)
+	}
+	if len(deniedResult.Content) == 0 || !strings.Contains(deniedResult.Content[0].Text, "ROLE_DENIED") {
+		t.Fatalf("expected ROLE_DENIED, got %s", denied.Result)
+	}
+}
+
+func TestUnknownVersionIsReportedOverStdio(t *testing.T) {
+	fake := fakeapi.New().Seed()
+	fake.Version = "9.9.9"
+	defer fake.Close()
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	cfgPath := writeConfig(t, dir, fake.URL, "admin")
+	s := startSession(t, bin, cfgPath, fake.AuthKey)
+
+	s.call("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "t", "version": "1"}})
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	call := s.call("tools/call", map[string]any{"name": "gptload_capabilities", "arguments": map[string]any{}})
+	var result struct {
+		IsError           bool            `json:"isError"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(call.Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Fatalf("capabilities must still answer on an unknown version: %s", call.Result)
+	}
+	var capabilities struct {
+		Instances []struct {
+			VersionStatus string `json:"version_status"`
+			Capabilities  struct {
+				Read  bool `json:"read"`
+				Write bool `json:"write"`
+			} `json:"capabilities"`
+		} `json:"instances"`
+	}
+	if err := json.Unmarshal(result.StructuredContent, &capabilities); err != nil {
+		t.Fatal(err)
+	}
+	if len(capabilities.Instances) != 1 {
+		t.Fatalf("unexpected capabilities %s", result.StructuredContent)
+	}
+	inst := capabilities.Instances[0]
+	if inst.VersionStatus != "unknown" || inst.Capabilities.Write || !inst.Capabilities.Read {
+		t.Fatalf("unknown version must allow reads and block writes: %+v", inst)
+	}
+}
+
+func TestCLIVersionAndCatalog(t *testing.T) {
+	bin := buildBinary(t)
+	out, err := exec.Command(bin, "version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("version failed: %v %s", err, out)
+	}
+	if !strings.Contains(string(out), "2.0.0-rc.67") {
+		t.Fatalf("version output %q", out)
+	}
+	catalog, err := exec.Command(bin, "catalog").CombinedOutput()
+	if err != nil {
+		t.Fatalf("catalog failed: %v\n%s", err, catalog)
+	}
+	text := string(catalog)
+	if !strings.Contains(text, "control.group-credentials.reset-credit-consume") {
+		t.Fatal("catalog is missing routes")
+	}
+	if !strings.Contains(text, "every registered route is bound") {
+		t.Fatalf("catalog did not confirm coverage:\n%s", text)
+	}
+}
+
+var _ = fmt.Sprintf
+var _ = sync.Mutex{}
+var _ = config.Default

@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.4"
+          cache: true
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test ./...
+      - name: race
+        run: go test -race ./...
+      - name: build
+        run: CGO_ENABLED=0 go build -trimpath -o dist/gpt-load-mcp ./cmd/gpt-load-mcp
+      - name: coverage table
+        run: ./dist/gpt-load-mcp catalog | tail -1
+      - name: version
+        run: ./dist/gpt-load-mcp version

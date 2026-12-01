@@ -1,0 +1,113 @@
+# Compatibility — GPT Load rc.67
+
+## Pinned release
+
+| Item | Value |
+|---|---|
+| Project | https://github.com/tbphp/gpt-load |
+| Tag | `v2.0.0-rc.67` |
+| Commit | `92571e687fd7ce31f5f3a7cdb667c26181bc2499` |
+| Control routes | 93 registered `controlRoute(` entries + 1 retired (always 404) |
+| Process routes | 1 unauthenticated `GET /health` |
+
+Note on counts: `grep -c 'controlRoute(' internal/control/http_routes.go` returns 94
+because it also matches the `func controlRoute(` helper definition. The actual route
+entries are 93, one of which (`PUT /api/groups/:id`) is a registered 404. This server
+therefore audits **93 control route entries** and refuses the retired one locally.
+
+## How compatibility is decided
+
+The server reads `GET /api/system/info` and compares `version` with `2.0.0-rc.67`
+(build metadata after `+` is accepted). Status is one of:
+
+| Status | Behaviour |
+|---|---|
+| `supported` | full surface according to the role |
+| `unknown` | reads only; writes, probes and secret operations return `UPSTREAM_VERSION_UNVERIFIED` |
+| `missing` | same as `unknown`; the probe error is reported as a warning |
+
+The status is cached for 60 seconds per instance. There is no "assume latest" mode and
+no silent route probing: a new release requires a maintainer to re-audit the table.
+
+## Route coverage
+
+`gpt-load-mcp catalog` prints the authoritative table and fails if a route has neither a
+tool nor an explicit internal-only reason. The generated snapshot lives in
+[docs/coverage.md](coverage.md).
+
+Internal-only entries (no tool):
+
+| Route | Reason |
+|---|---|
+| `PUT /api/groups/:id` | retired in rc.67, always 404; use settings/channel/models subroutes |
+| `GET /api/modern/groups` | modern UI projection superseded by `control.groups.list` |
+| `GET /api/modern/access-keys` | superseded by `control.access-keys.list` |
+| `GET /api/modern/groups/usage` | superseded by `/api/usage` + `gptload_usage_summary` |
+| `GET /api/modern/groups/:id/credentials` | duplicates the classic collection; canonical tool uses the classic contract |
+| `GET /api/modern/groups/:id/credentials/:cid` | duplicates the classic detail route |
+
+Modern routes that add unique data are exposed: credential filter options and
+credential/access-key RPM peaks.
+
+## Idempotency
+
+Only these seven routes accept `Idempotency-Key` (canonical lowercase UUID v4;
+`428` when missing, `409` on key reuse with a different payload):
+
+| Route | Operation kind |
+|---|---|
+| `POST /api/groups` | group_create |
+| `POST /api/groups/:id/credentials/import` | credential_import |
+| `POST /api/groups/:id/credentials/connect` | credential_import (connect) |
+| `POST /api/groups/:id/credentials/reset-credits/consume` | reset-credit |
+| `POST /api/access-keys` | access_key_create |
+| `POST /api/access-keys/:id/rotate` | access_key_rotate |
+| `PUT /api/access-keys/:id` | access_key_update |
+
+Every other mutation is sent at most once by this server. The header is dropped on
+routes that do not document it, because sending it would imply a guarantee that does
+not exist. Batch and change-set results report per-step status; a partial result is
+never reported as success.
+
+## Query parameters
+
+Upstream rejects unknown query parameters with `400`. Tools therefore map to the exact
+observed allowlists and do not invent filters:
+
+* groups: `q`, `status`, `connection_type`, `sort`, `page`, `page_size` (max 100)
+* access keys: `q`, `status`, `sort`, `group_id`, `expiry`, `page`, `page_size`
+* credentials: `q`, `status`, `page`, `page_size` (only 20/50/100)
+* model prices: `usage`, `status`, `search`, `page`, `page_size`
+* proxies: `q`, `state`, `scheme`, `used`, `test`, `sort`, `page`, `page_size`
+* project models: `group_status`, `pricing_status`, `pricing_method`, `q`, `page`, `page_size`
+* logs: the documented filter list (page/page_size or cursor/limit)
+* usage: `from_ms`, `to_ms`, `group_id`, `access_key_id`, `channel_id`, `credential_id`, `upstream_model`
+
+`/api/usage` computes granularity server-side; this server never sends
+`granularity`/`group_by`/`order_by`.
+
+## Honest gaps (no tool, no claim)
+
+| Gap | Why |
+|---|---|
+| channel create/delete | no route in rc.67 |
+| generic task API | not present |
+| database restore / cross-resource transaction | not present |
+| atomic rollback | impossible; compensation is only best-effort for reversible fields |
+| future-route simulation | `/route/inspect` explains the current snapshot only |
+| full leaderboard | `/api/usage` distributions are top-5 + `Other` |
+| latency percentiles | not exposed by `/api/usage`; log scans cannot produce them reliably |
+| remote human approval / secret download | requires a separate authenticated design; approval is local CLI |
+| whole-config import | no import route; only diff + typed per-change plans |
+| secret artifacts via MCP resources | deliberately excluded; CLI only |
+
+## Extension points
+
+* `internal/compat/table.go` — the route table (add a release entry, keep the old one)
+* `internal/contracts/registry.go` — route → tool binding and internal-only reasons
+* `internal/tools/*` — typed tool handlers
+* `internal/fakeapi` — fixtures for the documented shapes
+
+Adding a release means: transcribe the route diff, add DTO changes, add fixture tests,
+then bump `compat.Release` and the `SupportedVersions` list. Never widen
+`SupportedVersions` to a prefix range.

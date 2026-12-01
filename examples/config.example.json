@@ -1,0 +1,37 @@
+{
+  "server_name": "gpt-load-mcp",
+  "instances": [
+    {
+      "id": "prod",
+      "base_url": "https://gpt-load.internal.example",
+      "auth_key_env": "GPTLOAD_AUTH_KEY",
+      "default": true
+    },
+    {
+      "id": "staging",
+      "base_url": "https://gpt-load-staging.internal.example",
+      "auth_key_file": "/etc/gpt-load-mcp/staging.key",
+      "timeout_ms": 15000
+    }
+  ],
+  "policy": {
+    "role": "operator",
+    "allow_unapproved_apply": false,
+    "allowed_probe_targets": ["127.0.0.1", "10.20.0.0/16"],
+    "deny_probe_targets": ["10.20.99.0/24"]
+  },
+  "limits": {
+    "max_page_size": 100,
+    "max_batch": 20,
+    "max_rows": 500,
+    "max_response_bytes": 8388608,
+    "request_timeout_ms": 30000,
+    "max_probe_per_call": 8
+  },
+  "state_dir": "/var/lib/gpt-load-mcp",
+  "artifacts": {
+    "root": "/var/lib/gpt-load-mcp/artifacts",
+    "ttl_hours": 24,
+    "max_bytes": 16777216
+  }
+}
