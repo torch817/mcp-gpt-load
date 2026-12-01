@@ -264,6 +264,14 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		}
 		upstreamOp = "control.groups.settings.update"
 		target = "group:" + itoa64(int64(step.GroupID))
+		// The group settings proxy object is the same rc.67
+		// outboundproxy.Config as the global one; check it at preview so a
+		// denied destination never becomes a stored plan.
+		if step.Proxy != nil {
+			if err := a.guardBodyTargets(ctx, instanceID, map[string]any{"proxy": step.Proxy}); err != nil {
+				return view, "", "", false, "", err
+			}
+		}
 	case "group_channel_update":
 		if step.GroupID == 0 || step.ChannelID == "" {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: group_id and channel_id are required", index)
@@ -381,10 +389,11 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		}
 		upstreamOp = "control.settings.update"
 		target = "settings:global"
-		if proxyURL, ok := settingsProxyTarget(step.Settings); ok {
-			if err := a.Policy.CheckTarget(proxyURL); err != nil {
-				return view, "", "", false, "", err
-			}
+		// Share the request-body guard: it mirrors the upstream decoder for
+		// proxy_config (case-insensitive members, collisions refused) and
+		// resolves a managed proxy reference before the plan is stored.
+		if err := a.guardBodyTargets(ctx, instanceID, map[string]any{"settings": step.Settings}); err != nil {
+			return view, "", "", false, "", err
 		}
 	default:
 		return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: unknown op %q", index, step.Op)
@@ -470,6 +479,9 @@ func (a *API) groupFingerprint(ctx context.Context, instanceID string, groupID u
 	if err != nil {
 		return "", err
 	}
+	if problem := groupSettingsProblem(env.RawData()); problem != "" {
+		return "", toolErr("PRECONDITION_UNAVAILABLE", "the group settings read returned no usable document to fingerprint: %s", problem)
+	}
 	fp := documentFingerprint(env.RawData())
 	if fp == "" {
 		return "", toolErr("PRECONDITION_UNAVAILABLE", "the group settings read returned no usable document to fingerprint")
@@ -481,6 +493,9 @@ func (a *API) settingsFingerprint(ctx context.Context, instanceID string) (strin
 	env, err := a.read(ctx, instanceID, "control.settings.get", nil, nil)
 	if err != nil {
 		return "", err
+	}
+	if problem := settingsValuesProblem(env.RawData()); problem != "" {
+		return "", toolErr("PRECONDITION_UNAVAILABLE", "the global settings read returned no usable values document to fingerprint: %s", problem)
 	}
 	fp := fingerprintOf(env.RawData(), "values")
 	if fp == "" {
@@ -502,6 +517,10 @@ type StepResult struct {
 	ErrorCode string `json:"error_code,omitempty"`
 	Message   string `json:"message,omitempty"`
 	Readback  bool   `json:"readback_observed"`
+	// IdempotencyKey is reported when a failed write may have committed and
+	// the route documents a key, so the step can be replayed under that key
+	// instead of repeating the intent under a new one.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type ChangeApplyOut struct {
@@ -571,8 +590,9 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 			te := AsToolError(execErr)
 			result.ErrorCode = te.Code
 			result.Message = te.Message
+			result.IdempotencyKey = idempotencyKeyFrom(te)
 			switch te.Code {
-			case "UPSTREAM_TIMEOUT", "CANCELLED", "UPSTREAM_UNAVAILABLE":
+			case "UPSTREAM_TIMEOUT", "CANCELLED", "UPSTREAM_UNAVAILABLE", "OUTCOME_UNKNOWN":
 				result.Status = "unknown"
 				out.Status = "partial_unknown"
 			default:
@@ -632,6 +652,21 @@ func stepStatus(s string) journal.Status {
 	return journal.StatusFailed
 }
 
+// idempotencyKeyFrom extracts the reported key from an OUTCOME_UNKNOWN error.
+// It is a random UUID, not a secret, and was already visible on success.
+func idempotencyKeyFrom(te *ToolError) string {
+	if te == nil || te.Code != "OUTCOME_UNKNOWN" || len(te.Details) == 0 {
+		return ""
+	}
+	var details struct {
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	if err := json.Unmarshal(te.Details, &details); err != nil {
+		return ""
+	}
+	return details.IdempotencyKey
+}
+
 // durationContext bounds one tool call by limits.max_duration_ms.
 func (a *API) durationContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	ms := a.Config.Limits.MaxDurationMS
@@ -688,11 +723,17 @@ func (a *API) fingerprintForStep(ctx context.Context, instanceID string, step jo
 		if err != nil {
 			return "", err
 		}
+		if problem := groupSettingsProblem(env.RawData()); problem != "" {
+			return "", toolErr("PRECONDITION_UNAVAILABLE", "the group settings read returned no usable document to fingerprint: %s", problem)
+		}
 		return documentFingerprint(env.RawData()), nil
 	case "settings_update":
 		env, err := a.read(ctx, instanceID, "control.settings.get", nil, nil)
 		if err != nil {
 			return "", err
+		}
+		if problem := settingsValuesProblem(env.RawData()); problem != "" {
+			return "", toolErr("PRECONDITION_UNAVAILABLE", "the global settings read returned no usable values document to fingerprint: %s", problem)
 		}
 		return fingerprintOf(env.RawData(), "values"), nil
 	}

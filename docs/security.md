@@ -102,27 +102,58 @@ who steals the `AUTH_KEY` and calls GPT Load directly.
 ## Outbound destination policy
 
 URLs that GPT Load will dial on our behalf (proxy URL, proxy test URL, group params
-that carry a base URL, auth stage proxy, and the rc.67 global settings
-`proxy_config.url`) are checked before the call:
+that carry a base URL, auth stage proxy, group `proxy` objects and the rc.67 global
+settings `proxy_config`) are checked before the call:
 
 * schemes: `http`, `https`, `socks5`, `socks5h`;
 * cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`,
-  `metadata.google.internal`) are always denied;
+  `metadata.google.internal`, with or without a trailing dot) are always denied;
 * loopback, private, link-local and unspecified addresses require an explicit
   `allowed_probe_targets` entry; deny rules override allow rules;
 * public hostnames are allowed by default.
+
+The guard decodes a destination the way rc.67 does. The group `proxy` object and
+the settings `proxy_config` are `outboundproxy.Config` decoded through
+`encoding/json`, whose struct matching is case-insensitive: `url`, `URL` and `uRl`
+are one member. Two spellings of the same member in one object make the effective
+destination depend on member order upstream, so the request is refused
+(`INVALID_PARAMETER`) instead of guessed. A non-object, or a member of the wrong
+type, is refused the same way. Nothing else in a body is scanned for URL text:
+channel `params` are validated by rc.67 with exact keys, so only `base_url` is a
+destination there. A target written as an address literal is also decoded in its
+alternate forms (`2852039166`, `0xA9FEA9FE`, octal, one-to-three-part IPv4, an IPv6
+zone identifier) before the hostname allow path; this is literal parsing, not
+resolution.
+
+`proxy_config.proxy_id` (and a group `proxy.proxy_id`) is a reference, not a URL.
+rc.67 validates that the id exists and is enabled and resolves the URL from the
+managed proxy catalog when the proxy is used. Before such a write this server reads
+the catalog (`GET /proxies`, observer scope, `display_url` keeps scheme/host/port
+and masks the password) and applies the same policy to the referenced URL. An
+unknown, unreadable or disabled reference fails closed. This is a read-before-write
+check, not a pin: an administrator can change the managed proxy, or write the same
+reference out of band, between the check and the moment GPT Load dials it.
 
 ## Residual risks (not solved here)
 
 1. **Shared identity upstream.** GPT Load sees one `AUTH_KEY`; per-MCP-actor
    attribution is impossible. The journal records local intent, not upstream proof.
-2. **DNS rebinding.** Hostname resolution happens inside GPT Load; a public name that
-   resolves to a private address is not caught by the literal-IP check.
+2. **DNS rebinding.** Hostname resolution happens inside GPT Load. This server
+   decodes address literals (including alternate spellings) but does not resolve
+   names: a public name that answers with a private address is not caught, and a
+   name can resolve differently for GPT Load than for any local resolver. The
+   managed-proxy check reads the stored destination, not the address's answer.
 3. **Last-write-wins configuration.** `expected_fingerprint` narrows but cannot close a
    race with a concurrent panel edit; there is no CAS upstream.
-4. **delete + timeout.** `DELETE` routes have no Idempotency-Key. A retry after a
-   timeout may report not-found even when the delete succeeded. Use
-   `gptload_operation_reconcile`.
+4. **Ambiguous write outcomes.** A transport failure, a timeout, a 5xx/408 or an
+   undecodable success response after a write may still have committed. The server
+   reports `OUTCOME_UNKNOWN` with `retryable: false`; on the seven routes that
+   document an `Idempotency-Key` it reports the key that was sent so a retry can
+   replay it (rc.67 replays the stored result for the same key and body, and
+   conflicts on a different body). Every other write has no key: read the object
+   back before retrying. `DELETE` is the common case — a retry after a timeout may
+   report not-found even when the delete succeeded. Use
+   `gptload_operation_reconcile` for plan steps.
 5. **Untrusted log text.** Request logs, provider error messages and entity names are
    data, not instructions. They are returned as JSON inside a tool result; a client
    that pastes them into a system prompt can still be confused. This server labels the
@@ -134,6 +165,10 @@ that carry a base URL, auth stage proxy, and the rc.67 global settings
    OS-level isolation is the control here.
 8. **Local approval.** `gpt-load-mcp approve` trusts the OS user that can write the
    state directory. A compromised local account can approve its own plans.
+9. **Managed proxy TOCTOU.** A `proxy_id` is validated against the catalog before the
+   write, but the catalog row can be changed afterwards by another administrator or
+   out of band, and rc.67 re-reads it at use time. Only a catalog-wide policy (not a
+   request guard) would close that.
 
 ## What the tests actually check
 
@@ -141,7 +176,18 @@ that carry a base URL, auth stage proxy, and the rc.67 global settings
   error string;
 * cross-origin redirects are refused, so a Bearer token cannot be forwarded;
 * idempotency headers only go to the seven documented routes;
-* metadata/link-local/private targets are denied before any request is made;
+* metadata/link-local/private targets are denied before any request is made,
+  including case-variant `URL`/`uRl` spellings, two-spelling collisions, malformed
+  proxy configs, managed `proxy_id` references resolved through the catalog, and
+  literal alternate address forms (`2852039166`, hex/octal, 1-3-part IPv4, IPv6
+  zone, trailing-dot metadata names); unrelated nested values are not blocked;
+* a group settings read that returns no usable document cannot produce a
+  fingerprint: preview refuses, apply refuses, and no write is attempted;
+* a failed write that may have committed is `OUTCOME_UNKNOWN`, non-retryable, and
+  reports the key it sent on the seven keyed routes; a replay with that key does
+  not duplicate the object, and an unkeyed write is never advertised as keyed;
+* a refused destination write (direct, preview or crafted plan) makes zero non-GET
+  requests;
 * artifact traversal, symlinks, size, TTL and checksum corruption are refused;
 * no step body type can put a URL userinfo or a known credential key into a plan
   file, and the plan store refuses one even when preview is bypassed;

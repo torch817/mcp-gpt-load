@@ -30,6 +30,35 @@
 * The outbound destination policy now runs for every request body (proxy objects,
   top-level `url`, group `params.base_url`, and the rc.67 global settings
   `proxy_config.url`) and for multipart proxy fields, not only probe operations.
+* Outbound destination decoding now matches rc.67 instead of only the exact
+  spelling `url`: the group `proxy` object and settings `proxy_config` are decoded
+  through `encoding/json` semantics (member names match case-insensitively; a body
+  with two spellings of one member is refused as ambiguous; a non-object or a
+  member of the wrong type is `INVALID_PARAMETER`). A guarded write is refused
+  before any upstream call.
+* `proxy_config.proxy_id` and group `proxy.proxy_id` are resolved through the
+  read-only proxy catalog (`display_url`, observer scope) and checked against the
+  same destination policy before the write; an unknown, unreadable or disabled
+  reference fails closed (`PROXY_REFERENCE_UNRESOLVED` /
+  `PROXY_REFERENCE_DISABLED`). The group settings preview checks a `proxy` carrier
+  too, so a denied destination never becomes a stored plan.
+* A group settings read that returns no usable document (absent 200 data,
+  normalised to `{}`) is refused before hashing (`PRECONDITION_READ_FAILED` at
+  preview, `PRECONDITION_UNAVAILABLE` for an expected-fingerprint comparison,
+  `RESPONSE_SHAPE` for the read tool); global settings `values` must be a JSON
+  object. rc.67 always emits `channel_id`, `connection_type`, `name` and
+  `enabled`, so there is no valid empty settings document to fingerprint.
+* A failed write that may have committed upstream (transport failure, timeout,
+  5xx/408, undecodable success response) is now reported as non-retryable
+  `OUTCOME_UNKNOWN` with the operation, the cause, and — on the seven routes that
+  document an Idempotency-Key — the key that was actually sent, so a retry replays
+  that key instead of repeating the intent under a new one. Routes without a key
+  require a readback. Definite 4xx refusals keep their code. Change-set steps mark
+  such a failure `unknown` and report the key on the step result.
+* Literal alternate address forms in a target URL (`2852039166`, `0xA9FEA9FE`,
+  octal, one-to-three-part IPv4, an IPv6 zone, a trailing dot on a metadata name)
+  are decoded locally before the hostname allow path. This is address-literal
+  parsing only; hostname resolution and rebinding remain the upstream residual.
 * `gptload_change_preview` validates the rc.67 group model document, so a
   `group_create`/`group_models_update` step cannot pass preview and fail on apply.
 * `limits.max_duration_ms` bounds plan apply and multi-page scans, and is reported

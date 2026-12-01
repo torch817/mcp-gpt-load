@@ -195,6 +195,25 @@ func (s *Server) Recorded() []Record {
 	return out
 }
 
+// GroupCount returns the number of stored groups under the fake's lock, for
+// assertions made after a dropped request whose handler may still be running.
+func (s *Server) GroupCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.Groups)
+}
+
+// GroupPriority returns one group's priority under the fake's lock.
+func (s *Server) GroupPriority(id uint64) (int32, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.Groups[id]
+	if !ok {
+		return 0, false
+	}
+	return g.Priority, true
+}
+
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	body := readBody(r)
 	s.mu.Lock()

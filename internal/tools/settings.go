@@ -27,6 +27,9 @@ func (a *API) settingsGet(ctx context.Context, in InstanceIn) (Envelope, error) 
 	if err != nil {
 		return Envelope{}, err
 	}
+	if problem := settingsValuesProblem(env.RawData()); problem != "" {
+		return Envelope{}, toolErr("RESPONSE_SHAPE", "the global settings read returned no usable values document: %s", problem)
+	}
 	env.Completeness = &Completeness{Scope: "settings", Partial: false,
 		DataQuality: []string{"fingerprint computed over the values document; pass it as expected_fingerprint to detect concurrent edits"}}
 	env.Meta = mergeMeta(env.Meta, map[string]string{"fingerprint": fingerprintOf(env.RawData(), "values")})
@@ -59,6 +62,10 @@ func (a *API) settingsUpdate(ctx context.Context, in SettingsUpdateIn) (Envelope
 		current, err := a.read(ctx, in.InstanceID, "control.settings.get", nil, nil)
 		if err != nil {
 			return Envelope{}, err
+		}
+		if problem := settingsValuesProblem(current.RawData()); problem != "" {
+			return Envelope{}, toolErr("PRECONDITION_UNAVAILABLE",
+				"the global settings read returned no usable values document to compare against expected_fingerprint: %s", problem)
 		}
 		got := fingerprintOf(current.RawData(), "values")
 		if got != in.ExpectedFingerprint {

@@ -40,6 +40,27 @@ func TestIdempotentRoutesAreExactlyTheDocumentedSeven(t *testing.T) {
 	}
 }
 
+func TestAmbiguousWriteClassification(t *testing.T) {
+	cases := map[string]bool{
+		"control.groups.create":                      true,  // mutation + Idempotency-Key
+		"control.groups.settings.update":             true,  // mutation, no key
+		"control.groups.delete":                      true,  // destructive
+		"control.access-keys.create":                 true,  // secret export that persists
+		"control.access-keys.rotate":                 true,  // secret export that persists
+		"control.proxies.reveal":                     false, // secret export, read-only
+		"control.group-credentials.download":         false, // secret export, read-only
+		"control.group-credentials.download-all":     false,
+		"control.groups.list":                        false, // read
+		"control.proxies.test":                       false, // external probe, no config write
+		"control.settings.request-redaction.preview": false,
+	}
+	for id, want := range cases {
+		if got := MustLookup(id).AmbiguousWrite(); got != want {
+			t.Errorf("%s.AmbiguousWrite() = %v, want %v", id, got, want)
+		}
+	}
+}
+
 func TestClassifyVersion(t *testing.T) {
 	cases := map[string]VersionStatus{
 		"":                VersionMissing,

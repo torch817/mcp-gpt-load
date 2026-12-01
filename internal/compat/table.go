@@ -77,6 +77,27 @@ func (o Operation) Write() bool {
 	return o.Effect == EffectMutation || o.Effect == EffectDestructive || o.Effect == EffectSecret
 }
 
+// AmbiguousWrite reports whether a failed call may still have changed upstream
+// state. A transport failure, a 5xx or an undecodable success response after a
+// write was sent cannot prove the write did not commit, so such a failure must
+// not be advertised as safely retryable. Reads, external probes and the
+// secret-export routes (reveal/download) do not persist configuration.
+func (o Operation) AmbiguousWrite() bool {
+	if o.Method == "GET" {
+		return false
+	}
+	switch o.Effect {
+	case EffectMutation, EffectDestructive:
+		return true
+	case EffectSecret:
+		path := o.Path
+		return !strings.HasSuffix(path, "/reveal") &&
+			!strings.HasSuffix(path, "/download") &&
+			!strings.HasSuffix(path, "/download-all")
+	}
+	return false
+}
+
 func op(id, method, path, summary, family string, effect Effect, scope Scope, risk Risk, idem bool) Operation {
 	return Operation{ID: id, Method: method, Path: path, Summary: summary, Family: family, Effect: effect, Scope: scope, Risk: risk, IdemKey: idem}
 }

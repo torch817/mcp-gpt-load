@@ -49,3 +49,18 @@ func (e *Error) Error() string {
 func (e *Error) IsAuth() bool {
 	return e.Status == 401 || e.Status == 403 || e.Code == "UPSTREAM_AUTH_FAILED"
 }
+
+// Ambiguous reports whether a failed request may still have taken effect
+// upstream. Transport failures and undecodable responses cannot prove the
+// server did not commit; a 5xx or 408 means it answered after it may already
+// have written. Request-level failures (path, encoding, key validation) are
+// rejected before anything is sent and are not ambiguous.
+func (e *Error) Ambiguous() bool {
+	switch e.Kind {
+	case KindTransport, KindDecode:
+		return true
+	case KindHTTP:
+		return e.Status == 408 || e.Status >= 500
+	}
+	return false
+}

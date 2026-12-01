@@ -286,7 +286,7 @@ func (a *API) invoke(ctx context.Context, instanceID, opID string, params map[st
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := a.guardBodyTargets(body); err != nil {
+	if err := a.guardBodyTargets(ctx, inst.ID, body); err != nil {
 		return nil, nil, err
 	}
 	if query == nil {
@@ -295,7 +295,7 @@ func (a *API) invoke(ctx context.Context, instanceID, opID string, params map[st
 	a.clampQuery(query)
 	resp, err := inst.Client.Do(ctx, client.Call{Op: op, Params: params, Query: query, Body: body, IdempotencyKey: idemKey, NoRetry: op.Probe()})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, a.writeFailure(op, idemKey, err)
 	}
 	return inst, a.newEnvelope(inst, op, resp, packed), nil
 }
@@ -306,102 +306,54 @@ func (a *API) invokeMultipart(ctx context.Context, instanceID, opID string, mp *
 	if err != nil {
 		return nil, err
 	}
-	if err := a.guardMultipartTargets(mp); err != nil {
+	if err := a.guardMultipartTargets(ctx, inst.ID, mp); err != nil {
 		return nil, err
 	}
 	resp, err := inst.Client.Do(ctx, client.Call{Op: op, Multipart: mp, NoRetry: true})
 	if err != nil {
-		return nil, err
+		return nil, a.writeFailure(op, "", err)
 	}
 	return a.newEnvelope(inst, op, resp, packed), nil
 }
 
-// guardMultipartTargets applies the destination policy to a multipart proxy
-// field, which reaches GPT Load as a JSON string rather than a request body.
-func (a *API) guardMultipartTargets(mp *client.Multipart) error {
-	if mp == nil {
-		return nil
+// writeFailure normalizes a failed write that may still have committed
+// upstream. A transport failure, a 5xx/408 answer or an undecodable success
+// response cannot prove the write did not land, so it is reported as a
+// non-retryable OUTCOME_UNKNOWN that names the operation and, where the route
+// documents an Idempotency-Key, the key that was actually sent. A retrying
+// caller can then replay that key instead of repeating the intent under a new
+// one, which is what created duplicate objects. Routes without a key say so and
+// require a readback. Definite refusals (4xx, request-level errors) keep their
+// original code and stay non-retryable.
+func (a *API) writeFailure(op compat.Operation, key string, err error) error {
+	if !op.AmbiguousWrite() {
+		return err
 	}
-	raw := mp.Fields["proxy"]
-	if strings.TrimSpace(raw) == "" {
-		return nil
+	var ce *client.Error
+	if !errors.As(err, &ce) || !ce.Ambiguous() {
+		return err
 	}
-	var proxy struct {
-		URL string `json:"url"`
+	details := map[string]any{
+		"operation":        op.ID,
+		"effect":           string(op.Effect),
+		"cause":            ce.Code,
+		"may_have_applied": true,
 	}
-	if err := json.Unmarshal([]byte(raw), &proxy); err != nil {
-		return toolErr("INVALID_PARAMETER", "proxy must be an object with an optional url")
+	if ce.Status > 0 {
+		details["http_status"] = ce.Status
 	}
-	if proxy.URL != "" {
-		return a.Policy.CheckTarget(proxy.URL)
+	if op.IdemKey && key != "" {
+		details["idempotency_key"] = key
+		details["retry"] = "reuse this idempotency_key with the identical body (rc.67 replays the stored result) or read the resource back before retrying; a new key repeats the intent"
+	} else {
+		details["retry"] = "read the affected resource back before retrying; this route has no Idempotency-Key, so a repeated request can duplicate the effect"
 	}
-	return nil
-}
-
-// guardBodyTargets validates every outbound destination carried in a request
-// body: proxy objects, a top-level url, group params carrying a base URL, and the
-// rc.67 global settings proxy_config. It runs for every operation, not only
-// probes, because ordinary mutations can also make GPT Load dial an address.
-func (a *API) guardBodyTargets(body any) error {
-	if body == nil {
-		return nil
+	return &ToolError{
+		Code:      "OUTCOME_UNKNOWN",
+		Message:   "the request was sent but no usable response arrived; GPT Load may have committed it, so the outcome is unknown and this failure is not safely retryable on its own",
+		Details:   mustJSON(details),
+		Retryable: false,
 	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return nil
-	}
-	var carriers struct {
-		Proxy *struct {
-			URL string `json:"url"`
-		} `json:"proxy"`
-		URL      string         `json:"url"`
-		Params   map[string]any `json:"params"`
-		Settings map[string]any `json:"settings"`
-	}
-	_ = json.Unmarshal(raw, &carriers)
-	if carriers.Proxy != nil && carriers.Proxy.URL != "" {
-		if err := a.Policy.CheckTarget(carriers.Proxy.URL); err != nil {
-			return err
-		}
-	}
-	if carriers.URL != "" {
-		if err := a.Policy.CheckTarget(carriers.URL); err != nil {
-			return err
-		}
-	}
-	if base, ok := carriers.Params["base_url"].(string); ok && base != "" {
-		if err := a.Policy.CheckTarget(base); err != nil {
-			return err
-		}
-	}
-	if proxyURL, ok := settingsProxyTarget(carriers.Settings); ok {
-		if err := a.Policy.CheckTarget(proxyURL); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// settingsProxyTarget returns the rc.67 global outbound-proxy URL carried by a
-// settings document. rc.67 types proxy_config as outboundproxy.Config
-// ({mode, url, proxy_id}); a custom URL is the only destination in that shape.
-// proxy_id references a managed proxy entity and carries no URL here; that
-// entity's own URL is guarded when it is written. Nothing else in the settings
-// document is treated as a destination.
-func settingsProxyTarget(settings map[string]any) (string, bool) {
-	raw, ok := settings["proxy_config"]
-	if !ok || raw == nil {
-		return "", false
-	}
-	obj, ok := raw.(map[string]any)
-	if !ok {
-		return "", false
-	}
-	u, ok := obj["url"].(string)
-	if !ok || strings.TrimSpace(u) == "" {
-		return "", false
-	}
-	return u, true
 }
 
 func (a *API) clampQuery(q url.Values) {

@@ -93,6 +93,9 @@ func (a *API) groupSettingsGet(ctx context.Context, in GroupIn) (Envelope, error
 	if err != nil {
 		return Envelope{}, err
 	}
+	if problem := groupSettingsProblem(env.RawData()); problem != "" {
+		return Envelope{}, toolErr("RESPONSE_SHAPE", "the group settings read returned no usable document: %s", problem)
+	}
 	env.Meta = mergeMeta(env.Meta, map[string]string{"fingerprint": documentFingerprint(env.RawData())})
 	return *env, nil
 }
@@ -276,6 +279,10 @@ func (a *API) groupSettingsUpdate(ctx context.Context, in GroupSettingsUpdateIn)
 		if err != nil {
 			return Envelope{}, err
 		}
+		if problem := groupSettingsProblem(current.RawData()); problem != "" {
+			return Envelope{}, toolErr("PRECONDITION_UNAVAILABLE",
+				"the group settings read returned no usable document to compare against expected_fingerprint: %s", problem)
+		}
 		got := documentFingerprint(current.RawData())
 		if got != in.ExpectedFingerprint {
 			return Envelope{}, &ToolError{Code: "PRECONDITION_FAILED",
@@ -418,6 +425,49 @@ func documentFingerprint(raw json.RawMessage) string {
 	}
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])
+}
+
+// groupSettingsProblem reports why raw is not a usable rc.67 group settings
+// document, or "" when it is usable. GroupSettingsResponse emits channel_id,
+// connection_type, name and enabled on every response (no omitempty), so a
+// document without them is an upstream anomaly, not a valid empty settings
+// object. A client that normalises an absent data member to `{}` must not turn
+// that anomaly into a fingerprint.
+func groupSettingsProblem(raw json.RawMessage) string {
+	var doc struct {
+		ChannelID      *string `json:"channel_id"`
+		ConnectionType *string `json:"connection_type"`
+		Name           *string `json:"name"`
+		Enabled        *bool   `json:"enabled"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "the response is not a JSON object"
+	}
+	if doc.ChannelID == nil || strings.TrimSpace(*doc.ChannelID) == "" ||
+		doc.ConnectionType == nil || strings.TrimSpace(*doc.ConnectionType) == "" ||
+		doc.Name == nil || doc.Enabled == nil {
+		return "the response is missing channel_id, connection_type, name or enabled, which rc.67 always returns"
+	}
+	return ""
+}
+
+// settingsValuesProblem reports why raw carries no usable rc.67 global settings
+// values object. `values` is a typed object in SettingsResponse; null, an array
+// or a scalar is not a document this server may fingerprint.
+func settingsValuesProblem(raw json.RawMessage) string {
+	var wrapper map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &wrapper); err != nil {
+		return "the response is not a JSON object"
+	}
+	target, ok := wrapper["values"]
+	if !ok {
+		return "the response has no values member"
+	}
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(target, &values); err != nil || values == nil {
+		return "values is not a JSON object"
+	}
+	return ""
 }
 
 // fingerprintOf hashes a sub-document (for example "values") of an upstream

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/torch817/mcp-gpt-load/internal/compat"
@@ -159,11 +160,14 @@ func (p *Policy) CheckTarget(raw string) error {
 	if host == "" {
 		return deny("TARGET_INVALID", "URL has no host")
 	}
-	lower := strings.ToLower(host)
+	// A trailing dot is an absolute-DNS spelling of the same name; compare the
+	// name without it so `metadata.google.internal.` cannot slip past the exact
+	// metadata check.
+	lower := strings.ToLower(strings.TrimSuffix(host, "."))
 	if lower == "metadata.google.internal" || lower == "metadata" {
 		return deny("TARGET_METADATA", "cloud metadata endpoints are always denied")
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := literalIP(host); ip != nil {
 		return p.checkIP(ip)
 	}
 	for _, d := range p.deniedHosts {
@@ -180,6 +184,82 @@ func (p *Policy) CheckTarget(raw string) error {
 	// here: a resolver that answers with a private address is a known gap (see
 	// docs/security.md).
 	return nil
+}
+
+// literalIP reports the address carried by a URL host without any DNS query:
+// canonical IPv4/IPv6, an IPv6 zone identifier, and the legacy inet_aton forms
+// (one to four decimal/octal/hex parts) that a libc resolver may accept. It
+// deliberately does not resolve names; a public name that answers with a
+// private address remains the documented upstream residual.
+func literalIP(host string) net.IP {
+	host = strings.TrimSuffix(host, ".")
+	if zone := strings.IndexByte(host, '%'); zone >= 0 {
+		if ip := net.ParseIP(host[:zone]); ip != nil {
+			return ip
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip
+	}
+	return parseLegacyIPv4(host)
+}
+
+// parseLegacyIPv4 implements the address-only subset of inet_aton: one to four
+// dot-separated parts, each decimal, 0x-hex or 0-octal, where the last part
+// fills the remaining bytes. Pure function; no resolution, no I/O.
+func parseLegacyIPv4(host string) net.IP {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return nil
+	}
+	var values [4]uint64
+	for i, part := range parts {
+		value, ok := parseInetPart(part)
+		if !ok {
+			return nil
+		}
+		values[i] = value
+	}
+	switch len(parts) {
+	case 1:
+		if values[0] > 0xffffffff {
+			return nil
+		}
+		return net.IPv4(byte(values[0]>>24), byte(values[0]>>16), byte(values[0]>>8), byte(values[0]))
+	case 2:
+		if values[0] > 0xff || values[1] > 0xffffff {
+			return nil
+		}
+		return net.IPv4(byte(values[0]), byte(values[1]>>16), byte(values[1]>>8), byte(values[1]))
+	case 3:
+		if values[0] > 0xff || values[1] > 0xff || values[2] > 0xffff {
+			return nil
+		}
+		return net.IPv4(byte(values[0]), byte(values[1]), byte(values[2]>>8), byte(values[2]))
+	default:
+		if values[0] > 0xff || values[1] > 0xff || values[2] > 0xff || values[3] > 0xff {
+			return nil
+		}
+		return net.IPv4(byte(values[0]), byte(values[1]), byte(values[2]), byte(values[3]))
+	}
+}
+
+func parseInetPart(part string) (uint64, bool) {
+	base := 10
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, part = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, part = 8, part[1:]
+	}
+	if part == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(part, base, 32)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
 }
 
 func (p *Policy) checkIP(ip net.IP) error {

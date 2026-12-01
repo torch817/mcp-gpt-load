@@ -227,3 +227,27 @@ func TestProcessHealth(t *testing.T) {
 		t.Fatalf("unexpected status %q", status)
 	}
 }
+
+func TestErrorAmbiguityClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		err  *Error
+		want bool
+	}{
+		{"transport", &Error{Kind: KindTransport, Code: "UPSTREAM_UNAVAILABLE"}, true},
+		{"timeout-transport", &Error{Kind: KindTransport, Code: "UPSTREAM_TIMEOUT"}, true},
+		{"decode", &Error{Kind: KindDecode, Code: "RESPONSE_DECODE"}, true},
+		{"server-500", &Error{Kind: KindHTTP, Status: 500, Code: "UPSTREAM_ERROR"}, true},
+		{"server-503", &Error{Kind: KindHTTP, Status: 503, Code: "UPSTREAM_ERROR"}, true},
+		{"request-timeout", &Error{Kind: KindHTTP, Status: 408, Code: "UPSTREAM_TIMEOUT"}, true},
+		{"validation", &Error{Kind: KindHTTP, Status: 422, Code: "VALIDATION_FAILED"}, false},
+		{"auth", &Error{Kind: KindHTTP, Status: 403, Code: "UPSTREAM_AUTH_FAILED"}, false},
+		{"conflict", &Error{Kind: KindHTTP, Status: 409, Code: "IDEMPOTENCY_KEY_REUSED"}, false},
+		{"request-build", &Error{Kind: KindRequest, Code: "PATH_TEMPLATE"}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.err.Ambiguous(); got != tc.want {
+			t.Errorf("%s: Ambiguous() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
