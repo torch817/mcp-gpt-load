@@ -278,12 +278,13 @@ func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut
 	return out, nil
 }
 
-// RouteInspect is the documented rc.67 route/inspect request.
+// RouteInspect is the documented rc.67 route/inspect request. rc.67 rejects a
+// zero access_key_id with VALIDATION_FAILED, so the key is required here too.
 type RouteInspectIn struct {
-	InstanceID    string  `json:"instance_id,omitempty" jsonschema:"configured instance id"`
-	Protocol      string  `json:"protocol" jsonschema:"protocol, e.g. openai-completions, anthropic, gemini"`
-	ExternalModel string  `json:"external_model" jsonschema:"model name the client asks for"`
-	AccessKeyID   *uint64 `json:"access_key_id,omitempty" jsonschema:"explain the route for this access key"`
+	InstanceID    string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
+	Protocol      string `json:"protocol" jsonschema:"protocol, e.g. openai-completions, anthropic, gemini"`
+	ExternalModel string `json:"external_model" jsonschema:"model name the client asks for"`
+	AccessKeyID   uint64 `json:"access_key_id" jsonschema:"required; rc.67 rejects route inspection with a zero or missing access_key_id. Use gptload_access_keys_list to find the id"`
 }
 
 type RouteGroup struct {
@@ -326,10 +327,11 @@ func (a *API) routeInspect(ctx context.Context, in RouteInspectIn) (RouteInspect
 	if err := requireNonEmpty("external_model", in.ExternalModel); err != nil {
 		return RouteInspectOut{}, err
 	}
-	body := map[string]any{"protocol": in.Protocol, "external_model": in.ExternalModel}
-	if in.AccessKeyID != nil {
-		body["access_key_id"] = *in.AccessKeyID
+	if in.AccessKeyID == 0 {
+		return RouteInspectOut{}, toolErr("INVALID_PARAMETER",
+			"access_key_id is required: rc.67 rejects route inspection with a zero access key id")
 	}
+	body := map[string]any{"protocol": in.Protocol, "external_model": in.ExternalModel, "access_key_id": in.AccessKeyID}
 	env, err := a.invokeEnvelope(ctx, in.InstanceID, "control.route.inspect", nil, body, "")
 	if err != nil {
 		return RouteInspectOut{}, err
@@ -372,7 +374,7 @@ type RouteMatrixIn struct {
 	InstanceID   string   `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	Protocol     string   `json:"protocol" jsonschema:"protocol applied to every model"`
 	Models       []string `json:"models" jsonschema:"models to inspect, at most limits.max_probe_per_call"`
-	AccessKeyIDs []uint64 `json:"access_key_ids,omitempty" jsonschema:"optional access keys; the matrix is models x keys"`
+	AccessKeyIDs []uint64 `json:"access_key_ids" jsonschema:"required; one or more access key ids, because rc.67 route inspection needs a nonzero access_key_id; the matrix is models x keys"`
 }
 
 type RouteMatrixOut struct {
@@ -387,30 +389,23 @@ func (a *API) routeMatrix(ctx context.Context, in RouteMatrixIn) (RouteMatrixOut
 	if in.Models == nil {
 		return RouteMatrixOut{}, toolErr("INVALID_PARAMETER", "models is required")
 	}
+	if len(in.AccessKeyIDs) == 0 {
+		return RouteMatrixOut{}, toolErr("INVALID_PARAMETER",
+			"access_key_ids is required: rc.67 route inspection needs a nonzero access_key_id for every row")
+	}
 	limit := a.Config.Limits.MaxProbePerCall
 	if limit <= 0 {
 		limit = 10
 	}
-	combos := len(in.Models)
-	if len(in.AccessKeyIDs) > 0 {
-		combos *= len(in.AccessKeyIDs)
-	}
+	combos := len(in.Models) * len(in.AccessKeyIDs)
 	if combos > limit {
 		return RouteMatrixOut{}, toolErr("LIMIT_EXCEEDED", "route matrix would call %d combinations; limit is %d", combos, limit)
 	}
 	out := RouteMatrixOut{InstanceID: in.InstanceID, Protocol: in.Protocol}
 	seen := map[uint64]bool{}
-	keys := in.AccessKeyIDs
-	if len(keys) == 0 {
-		keys = []uint64{0}
-	}
 	for _, model := range in.Models {
-		for _, key := range keys {
-			req := RouteInspectIn{InstanceID: in.InstanceID, Protocol: in.Protocol, ExternalModel: model}
-			if key != 0 {
-				k := key
-				req.AccessKeyID = &k
-			}
+		for _, key := range in.AccessKeyIDs {
+			req := RouteInspectIn{InstanceID: in.InstanceID, Protocol: in.Protocol, ExternalModel: model, AccessKeyID: key}
 			row, err := a.routeInspect(ctx, req)
 			if err != nil {
 				out.Warnings = append(out.Warnings, model+" / key "+itoa64(int64(key))+": "+AsToolError(err).Code)
@@ -434,7 +429,7 @@ type ImpactIn struct {
 	Protocol     string   `json:"protocol" jsonschema:"protocol for the route check"`
 	Models       []string `json:"models" jsonschema:"models whose routeability should be checked"`
 	GroupIDs     []uint64 `json:"group_ids,omitempty" jsonschema:"groups that a planned change would affect"`
-	AccessKeyIDs []uint64 `json:"access_key_ids,omitempty" jsonschema:"access keys that a planned change would affect"`
+	AccessKeyIDs []uint64 `json:"access_key_ids,omitempty" jsonschema:"access keys to inspect; required when models is set because rc.67 route inspection needs a nonzero access_key_id"`
 }
 
 type ImpactOut struct {

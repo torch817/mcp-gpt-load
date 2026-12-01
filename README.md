@@ -217,6 +217,8 @@ in destination checks, model-visible log text) are listed in
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Compiled binaries include third-party Go modules under
+their own licenses; the verified notices and full license texts are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/](LICENSES/).
 
 Русская версия: [README.ru.md](README.ru.md).

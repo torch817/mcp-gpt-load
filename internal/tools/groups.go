@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -40,7 +41,7 @@ type GroupsListIn struct {
 	InstanceID     string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	Q              string `json:"q,omitempty" jsonschema:"search text, at most 200 runes"`
 	Status         string `json:"status,omitempty" jsonschema:"group status filter; valid values come from gptload_group_options"`
-	ConnectionType string `json:"connection_type,omitempty" jsonschema:"connection type filter, e.g. api or subscription"`
+	ConnectionType string `json:"connection_type,omitempty" jsonschema:"connection type filter: api_key or subscription"`
 	Sort           string `json:"sort,omitempty" jsonschema:"one of recent|status|name|credentials|created"`
 	Page           int    `json:"page,omitempty" jsonschema:"1-based page number, default 1"`
 	PageSize       int    `json:"page_size,omitempty" jsonschema:"page size, default 20, max 100"`
@@ -96,20 +97,58 @@ func (a *API) groupSettingsGet(ctx context.Context, in GroupIn) (Envelope, error
 	return *env, nil
 }
 
+// GroupModelIn is one rc.67 group model entry. rc.67 decodes the entry with
+// DisallowUnknownFields and rejects it unless alias_enabled is present, so both
+// facts are part of the public input contract (internal/control/group_write.go).
+type GroupModelIn struct {
+	ID           string `json:"id" jsonschema:"upstream model id; required and non-empty"`
+	Alias        string `json:"alias,omitempty" jsonschema:"client-facing alias; must be non-empty when alias_enabled is true"`
+	AliasEnabled *bool  `json:"alias_enabled" jsonschema:"required on every model entry; rc.67 rejects an entry without it. true exposes alias to clients"`
+}
+
 type GroupCreateIn struct {
-	InstanceID          string   `json:"instance_id,omitempty" jsonschema:"configured instance id"`
-	Name                string   `json:"name" jsonschema:"group name"`
-	ChannelID           string   `json:"channel_id" jsonschema:"channel descriptor id, see gptload_channels_list"`
-	ConnectionType      string   `json:"connection_type" jsonschema:"connection type, e.g. api or subscription"`
-	Priority            *int32   `json:"priority,omitempty" jsonschema:"group priority (higher wins)"`
-	PriceMultiplier     *string  `json:"price_multiplier,omitempty" jsonschema:"decimal price multiplier string"`
-	Params              any      `json:"params,omitempty" jsonschema:"channel-specific parameters object, taken verbatim from the channel descriptor"`
-	Models              any      `json:"models,omitempty" jsonschema:"group model list document; when omitted upstream derives defaults"`
-	Credentials         string   `json:"credentials,omitempty" jsonschema:"newline-separated credentials to add; the value is never echoed back"`
-	StagedCredentialIDs []string `json:"staged_credential_ids,omitempty" jsonschema:"ids returned by gptload_auth_begin"`
-	ConfirmSameTarget   bool     `json:"confirm_same_target,omitempty" jsonschema:"acknowledge creating a group that targets the same upstream as an existing one"`
-	Proxy               any      `json:"proxy,omitempty" jsonschema:"proxy config object: {mode, url?} as accepted by rc.67"`
-	IdempotencyKey      string   `json:"idempotency_key,omitempty" jsonschema:"optional UUID v4; reuse it to retry the same create safely"`
+	InstanceID          string         `json:"instance_id,omitempty" jsonschema:"configured instance id"`
+	Name                string         `json:"name" jsonschema:"group name"`
+	ChannelID           string         `json:"channel_id" jsonschema:"channel descriptor id, see gptload_channels_list"`
+	ConnectionType      string         `json:"connection_type" jsonschema:"channel connection type: api_key or subscription; it must match the channel (see gptload_channels_list)"`
+	Priority            *int32         `json:"priority,omitempty" jsonschema:"optional priority (higher wins); rc.67 defaults to 0 when omitted and rejects null"`
+	PriceMultiplier     *string        `json:"price_multiplier,omitempty" jsonschema:"decimal price multiplier string"`
+	Params              any            `json:"params,omitempty" jsonschema:"channel-specific parameters object, taken verbatim from the channel descriptor"`
+	Models              []GroupModelIn `json:"models" jsonschema:"required rc.67 group model document; may be an empty array, but every entry needs id and alias_enabled"`
+	Credentials         string         `json:"credentials,omitempty" jsonschema:"newline-separated credentials to add; the value is never echoed back"`
+	StagedCredentialIDs []string       `json:"staged_credential_ids,omitempty" jsonschema:"ids returned by gptload_auth_begin"`
+	ConfirmSameTarget   bool           `json:"confirm_same_target,omitempty" jsonschema:"acknowledge creating a group that targets the same upstream as an existing one"`
+	Proxy               any            `json:"proxy,omitempty" jsonschema:"proxy config object: {mode, url?} as accepted by rc.67"`
+	IdempotencyKey      string         `json:"idempotency_key,omitempty" jsonschema:"optional UUID v4; reuse it to retry the same create safely"`
+}
+
+// groupModelsForRequest validates the rc.67 model document locally so a
+// malformed document never reaches the upstream as a VALIDATION_FAILED surprise,
+// and normalizes it the way rc.67 does (alias is dropped when not enabled).
+func groupModelsForRequest(models []GroupModelIn) ([]GroupModelIn, error) {
+	if models == nil {
+		return nil, toolErr("INVALID_PARAMETER", "models is required by rc.67; pass an array of group model objects (an empty array is valid)")
+	}
+	out := make([]GroupModelIn, 0, len(models))
+	for i, model := range models {
+		id := strings.TrimSpace(model.ID)
+		if id == "" {
+			return nil, toolErr("INVALID_PARAMETER", "models[%d].id must not be empty", i)
+		}
+		if model.AliasEnabled == nil {
+			return nil, toolErr("INVALID_PARAMETER", "models[%d].alias_enabled is required by rc.67", i)
+		}
+		normalized := GroupModelIn{ID: id, AliasEnabled: model.AliasEnabled}
+		if *model.AliasEnabled {
+			alias := strings.TrimSpace(model.Alias)
+			if alias == "" {
+				return nil, toolErr("INVALID_PARAMETER", "models[%d].alias must not be empty when alias_enabled is true", i)
+			}
+			normalized.Alias = alias
+		}
+		out = append(out, normalized)
+	}
+	return out, nil
 }
 
 func (a *API) groupCreate(ctx context.Context, in GroupCreateIn) (Envelope, error) {
@@ -122,11 +161,20 @@ func (a *API) groupCreate(ctx context.Context, in GroupCreateIn) (Envelope, erro
 	if err := requireNonEmpty("connection_type", in.ConnectionType); err != nil {
 		return Envelope{}, err
 	}
+	if in.ConnectionType != "api_key" && in.ConnectionType != "subscription" {
+		return Envelope{}, toolErr("INVALID_PARAMETER",
+			"connection_type must be api_key or subscription in rc.67, got %q", in.ConnectionType)
+	}
+	models, err := groupModelsForRequest(in.Models)
+	if err != nil {
+		return Envelope{}, err
+	}
 	body := map[string]any{
 		"name":                in.Name,
 		"channel_id":          in.ChannelID,
 		"connection_type":     in.ConnectionType,
 		"confirm_same_target": in.ConfirmSameTarget,
+		"models":              models,
 	}
 	if in.Priority != nil {
 		body["priority"] = *in.Priority
@@ -136,9 +184,6 @@ func (a *API) groupCreate(ctx context.Context, in GroupCreateIn) (Envelope, erro
 	}
 	if in.Params != nil {
 		body["params"] = in.Params
-	}
-	if in.Models != nil {
-		body["models"] = in.Models
 	}
 	if in.Credentials != "" {
 		body["credentials"] = in.Credentials

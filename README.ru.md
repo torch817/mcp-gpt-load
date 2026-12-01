@@ -176,6 +176,8 @@ GPT Load или провайдеру.
 
 ## Лицензия
 
-MIT — см. [LICENSE](LICENSE).
+MIT — см. [LICENSE](LICENSE). Собранный бинарник содержит сторонние Go-модули под их
+собственными лицензиями; проверенные notices и полные тексты лицензий —
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) и [LICENSES/](LICENSES/).
 
 English: [README.md](README.md).

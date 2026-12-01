@@ -48,7 +48,7 @@ func (a *API) modelsList(ctx context.Context, in ModelsListIn) (Envelope, error)
 type ModelsDiscoverIn struct {
 	InstanceID         string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	ChannelID          string `json:"channel_id" jsonschema:"channel descriptor id"`
-	ConnectionType     string `json:"connection_type" jsonschema:"connection type, e.g. api"`
+	ConnectionType     string `json:"connection_type" jsonschema:"channel connection type: api_key or subscription; it must match the channel"`
 	Params             any    `json:"params,omitempty" jsonschema:"channel parameters object"`
 	Credentials        string `json:"credentials,omitempty" jsonschema:"one credential used for discovery; never echoed"`
 	StagedCredentialID string `json:"staged_credential_id,omitempty" jsonschema:"staged credential id instead of a raw credential"`

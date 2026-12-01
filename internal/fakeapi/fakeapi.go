@@ -5,8 +5,10 @@
 package fakeapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -151,12 +153,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Seed() *Server {
-	g := &Group{ID: 1, Name: "alpha", ChannelID: "openai", ConnectionType: "api", Priority: 10, PriceMultiplier: "1.0", Enabled: true,
+	g := &Group{ID: 1, Name: "alpha", ChannelID: "openai", ConnectionType: "api_key", Priority: 10, PriceMultiplier: "1.0", Enabled: true,
 		Params: json.RawMessage(`{"base_url":"https://api.example.test"}`), Credentials: map[uint64]*Credential{}}
 	g.Credentials[1] = &Credential{ID: 1, Name: "key-1", Mask: "sk-a****1", Secret: "sk-alpha-secret-1", Status: "active", Weight: 10}
 	g.Credentials[2] = &Credential{ID: 2, Name: "key-2", Mask: "sk-b****2", Secret: "sk-alpha-secret-2", Status: "active", Weight: 5}
 	s.Groups[1] = g
-	s.Groups[2] = &Group{ID: 2, Name: "beta", ChannelID: "anthropic", ConnectionType: "api", Priority: 5, PriceMultiplier: "1.0",
+	s.Groups[2] = &Group{ID: 2, Name: "beta", ChannelID: "anthropic", ConnectionType: "api_key", Priority: 5, PriceMultiplier: "1.0",
 		Enabled: true, Params: json.RawMessage(`{}`), Credentials: map[uint64]*Credential{}}
 	s.Keys[10] = &AccessKey{ID: 10, Name: "client-a", Key: "ak-live-abcdef123456", MaskedKey: "ak-l***3456", Status: "active"}
 	s.Prices[20] = &Price{ID: 20, Channel: "openai", Model: "gpt-x", Input: "0.000001", Output: "0.000002"}
@@ -258,21 +260,27 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	case path == "/home/subscription-accounts" && r.Method == "GET":
 		writeData(w, map[string]any{"items": []any{}})
 	case path == "/groups/options" && r.Method == "GET":
-		writeData(w, map[string]any{"statuses": []string{"active", "disabled"}, "connection_types": []string{"api", "subscription"}, "sorts": []string{"recent", "status", "name", "credentials", "created"}})
+		writeData(w, map[string]any{"statuses": []string{"active", "disabled"}, "connection_types": []string{"api_key", "subscription"}, "sorts": []string{"recent", "status", "name", "credentials", "created"}})
 	case path == "/groups" && r.Method == "GET":
 		s.listGroups(w, r)
 	case path == "/groups" && r.Method == "POST":
 		s.withIdempotency(w, r, body, func() (int, any) {
-			name, channel, conn := gjson(body, "name"), gjson(body, "channel_id"), gjson(body, "connection_type")
-			if name == "" || channel == "" || conn == "" {
-				return 422, errPayload("VALIDATION_FAILED", "name, channel_id and connection_type are required")
+			create, errCode, errMessage := decodeGroupCreate(body)
+			if errCode != "" {
+				return 422, errPayload(errCode, errMessage)
 			}
 			s.mu.Lock()
 			id := s.nextID
 			s.nextID++
-			s.Groups[id] = &Group{ID: id, Name: name, ChannelID: channel, ConnectionType: conn, Priority: 1, PriceMultiplier: "1.0", Enabled: true, Credentials: map[uint64]*Credential{}, Params: json.RawMessage("{}")}
+			priority := int32(0)
+			if create.priority != nil {
+				priority = *create.priority
+			}
+			s.Groups[id] = &Group{ID: id, Name: create.name, ChannelID: create.channelID, ConnectionType: create.connectionType,
+				Priority: priority, PriceMultiplier: "1.0", Enabled: true, Credentials: map[uint64]*Credential{},
+				Params: json.RawMessage("{}"), Models: create.models}
 			s.mu.Unlock()
-			return 200, map[string]any{"group_id": id, "group_name": name, "credentials_added": 0, "credentials_duplicated": 0}
+			return 200, map[string]any{"group_id": id, "group_name": create.name, "credentials_added": 0, "credentials_duplicated": 0}
 		})
 	case strings.HasPrefix(path, "/groups/"):
 		s.handleGroup(w, r, path, body)
@@ -765,31 +773,149 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// channelConnectionType mirrors the single connection type rc.67 assigns to a
+// channel. Unknown ids default to api_key, the common case in the registry.
+func channelConnectionType(channelID string) string {
+	switch channelID {
+	case "antigravity", "claude", "codex", "devin", "grok", "muse":
+		return "subscription"
+	}
+	return "api_key"
+}
+
+type groupCreateRequest struct {
+	name           string
+	channelID      string
+	connectionType string
+	priority       *int32
+	models         []json.RawMessage
+}
+
+// decodeGroupCreate enforces the rc.67 group create requirements that this
+// fixture used to accept silently: a present models array whose entries each
+// carry a non-empty id and an explicit alias_enabled (internal/control/group_write.go),
+// a connection_type that matches the channel, and a priority that is either
+// absent or a valid int32 (null and non-integers are rejected).
+func decodeGroupCreate(body []byte) (groupCreateRequest, string, string) {
+	var wire struct {
+		Name                *string         `json:"name"`
+		ChannelID           string          `json:"channel_id"`
+		ConnectionType      string          `json:"connection_type"`
+		Priority            json.RawMessage `json:"priority"`
+		PriceMultiplier     json.RawMessage `json:"price_multiplier"`
+		Params              json.RawMessage `json:"params"`
+		Models              json.RawMessage `json:"models"`
+		Credentials         string          `json:"credentials"`
+		StagedCredentialIDs []string        `json:"staged_credential_ids"`
+		ConfirmSameTarget   bool            `json:"confirm_same_target"`
+		Proxy               json.RawMessage `json:"proxy"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return groupCreateRequest{}, "VALIDATION_FAILED", "request body does not match the rc.67 group create document: " + err.Error()
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return groupCreateRequest{}, "VALIDATION_FAILED", "request body carries a trailing JSON value"
+	}
+	if strings.TrimSpace(wire.ChannelID) == "" || strings.TrimSpace(wire.ConnectionType) == "" {
+		return groupCreateRequest{}, "VALIDATION_FAILED", "channel_id and connection_type are required"
+	}
+	expected := channelConnectionType(wire.ChannelID)
+	if wire.ConnectionType != expected {
+		return groupCreateRequest{}, "VALIDATION_FAILED",
+			"connection_type must be " + expected + " for channel " + wire.ChannelID
+	}
+	create := groupCreateRequest{name: wire.ChannelID, channelID: wire.ChannelID, connectionType: wire.ConnectionType}
+	if wire.Name != nil && strings.TrimSpace(*wire.Name) != "" {
+		create.name = strings.TrimSpace(*wire.Name)
+	}
+	if raw := bytes.TrimSpace(wire.Priority); len(raw) > 0 {
+		if bytes.Equal(raw, []byte("null")) {
+			return groupCreateRequest{}, "VALIDATION_FAILED", "priority must not be null"
+		}
+		var priority int32
+		if err := json.Unmarshal(raw, &priority); err != nil {
+			return groupCreateRequest{}, "VALIDATION_FAILED", "priority must be an int32 integer"
+		}
+		create.priority = &priority
+	}
+	rawModels := bytes.TrimSpace(wire.Models)
+	if len(rawModels) == 0 || bytes.Equal(rawModels, []byte("null")) {
+		return groupCreateRequest{}, "VALIDATION_FAILED", "models is required"
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(rawModels, &entries); err != nil {
+		return groupCreateRequest{}, "VALIDATION_FAILED", "models must be an array"
+	}
+	for i, raw := range entries {
+		var entry struct {
+			ID           string `json:"id"`
+			Alias        string `json:"alias"`
+			AliasEnabled *bool  `json:"alias_enabled"`
+		}
+		entryDecoder := json.NewDecoder(bytes.NewReader(raw))
+		entryDecoder.DisallowUnknownFields()
+		if err := entryDecoder.Decode(&entry); err != nil {
+			return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d] is not a valid group model entry: %s", i, err.Error())
+		}
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d].id must not be empty", i)
+		}
+		if entry.AliasEnabled == nil {
+			return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d].alias_enabled is required", i)
+		}
+		alias := ""
+		if *entry.AliasEnabled {
+			alias = strings.TrimSpace(entry.Alias)
+			if alias == "" {
+				return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d].alias must not be empty when alias_enabled is true", i)
+			}
+		}
+		normalized, _ := json.Marshal(map[string]any{"id": id, "alias": alias})
+		create.models = append(create.models, normalized)
+	}
+	return create, "", ""
+}
+
 func (s *Server) handleRouteInspect(w http.ResponseWriter, body []byte) {
 	var payload struct {
-		Protocol      string  `json:"protocol"`
-		ExternalModel string  `json:"external_model"`
-		AccessKeyID   *uint64 `json:"access_key_id"`
+		Protocol      string `json:"protocol"`
+		ExternalModel string `json:"external_model"`
+		AccessKeyID   uint64 `json:"access_key_id"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil || payload.Protocol == "" || payload.ExternalModel == "" {
 		writeErr(w, 422, "VALIDATION_FAILED", "protocol and external_model are required")
 		return
 	}
+	if payload.AccessKeyID == 0 {
+		writeErr(w, 422, "VALIDATION_FAILED", "access_key_id must not be zero (rc.67 route_inspect.go)")
+		return
+	}
 	s.mu.Lock()
+	key, ok := s.Keys[payload.AccessKeyID]
 	groupID := uint64(1)
+	if !ok {
+		s.mu.Unlock()
+		writeErr(w, 404, "NOT_FOUND", "access key not found")
+		return
+	}
+	accessKey := map[string]any{"id": key.ID, "name": key.Name, "status": key.Status}
 	if payload.ExternalModel == "missing-model" {
 		s.mu.Unlock()
 		writeData(w, map[string]any{"observed_at_ms": time.Now().UnixMilli(), "snapshot_revision": 7,
 			"route_strategy": "priority", "protocol": payload.Protocol, "operation": "chat",
 			"route_requirement": "model_supported", "external_model": payload.ExternalModel,
-			"routable": false, "reason_code": "no_group_supports_model", "groups": []any{}})
+			"access_key": accessKey, "routable": false, "reason_code": "no_group_supports_model", "groups": []any{}})
 		return
 	}
 	s.mu.Unlock()
 	writeData(w, map[string]any{"observed_at_ms": time.Now().UnixMilli(), "snapshot_revision": 7,
 		"route_strategy": "priority", "protocol": payload.Protocol, "operation": "chat",
 		"route_requirement": "model_supported", "external_model": payload.ExternalModel,
-		"access_key": map[string]any{"id": 10, "name": "client-a", "status": "active"},
+		"access_key": accessKey,
 		"routable":   true, "reason_code": "ok",
 		"groups": []any{map[string]any{"priority": 10, "group_id": groupID, "group_name": "alpha", "channel_id": "openai",
 			"route_mode": "priority", "route_requirement_satisfied": true, "upstream_model": "gpt-x",
@@ -818,7 +944,19 @@ func (s *Server) withIdempotency(w http.ResponseWriter, r *http.Request, body []
 		return
 	}
 	status, payload := fn()
-	encoded, _ := json.Marshal(map[string]any{"code": status, "message": "ok", "data": payload})
+	if status >= 400 {
+		// Validation failures are not replayed by rc.67: only a canonical result is stored.
+		if p, ok := payload.(map[string]any); ok {
+			if code, _ := p["code"].(string); code != "" {
+				message, _ := p["message"].(string)
+				writeErr(w, status, code, message)
+				return
+			}
+		}
+		writeErr(w, status, "BAD_REQUEST", "request rejected")
+		return
+	}
+	encoded, _ := json.Marshal(map[string]any{"code": 0, "message": "ok", "data": payload})
 	s.mu.Lock()
 	s.idem[key] = stored{digest: digest, status: status, body: encoded}
 	s.mu.Unlock()
@@ -895,12 +1033,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeData emits the rc.67 success envelope: an integer code of 0 on HTTP 200
+// (not the HTTP status). Error envelopes carry a string code instead.
 func writeData(w http.ResponseWriter, data any) {
-	writeJSON(w, 200, map[string]any{"code": 200, "message": "ok", "data": data})
+	writeJSON(w, 200, map[string]any{"code": 0, "message": "ok", "data": data})
 }
 
 func writeDataEmpty(w http.ResponseWriter) {
-	writeJSON(w, 200, map[string]any{"code": 200, "message": "ok"})
+	writeJSON(w, 200, map[string]any{"code": 0, "message": "ok"})
 }
 
 func writeRaw(w http.ResponseWriter, status int, body []byte) {

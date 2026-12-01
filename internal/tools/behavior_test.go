@@ -20,13 +20,15 @@ func TestUnknownVersionBlocksWritesButNotReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reads must stay available on an unknown version: %v", err)
 	}
-	_, err = h.api.groupCreate(h.ctx(), GroupCreateIn{Name: "x", ChannelID: "openai", ConnectionType: "api"})
+	_, err = h.api.groupCreate(h.ctx(), GroupCreateIn{Name: "x", ChannelID: "openai", ConnectionType: "api_key",
+		Models: []GroupModelIn{{ID: "gpt-x", AliasEnabled: ptr(false)}}})
 	mustCode(t, err, "UPSTREAM_VERSION_UNVERIFIED")
 }
 
 func TestObserverCannotWrite(t *testing.T) {
 	h := newHarness(t, config.RoleObserver, false)
-	_, err := h.api.groupCreate(h.ctx(), GroupCreateIn{Name: "x", ChannelID: "openai", ConnectionType: "api"})
+	_, err := h.api.groupCreate(h.ctx(), GroupCreateIn{Name: "x", ChannelID: "openai", ConnectionType: "api_key",
+		Models: []GroupModelIn{{ID: "gpt-x", AliasEnabled: ptr(false)}}})
 	mustCode(t, err, "ROLE_DENIED")
 	_, err = h.api.credentialTest(h.ctx(), CredentialTestIn{GroupID: 1, CredentialID: 1})
 	mustCode(t, err, "ROLE_DENIED")

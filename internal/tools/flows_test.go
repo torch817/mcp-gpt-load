@@ -165,9 +165,9 @@ func TestAuditLogAfterRun(t *testing.T) {
 func TestRouteMatrixBounded(t *testing.T) {
 	h := newHarness(t, config.RoleObserver, false)
 	h.api.Config.Limits.MaxProbePerCall = 2
-	_, err := h.api.routeMatrix(h.ctx(), RouteMatrixIn{Protocol: "openai-completions", Models: []string{"a", "b", "c"}})
+	_, err := h.api.routeMatrix(h.ctx(), RouteMatrixIn{Protocol: "openai-completions", Models: []string{"a", "b", "c"}, AccessKeyIDs: []uint64{10}})
 	mustCode(t, err, "LIMIT_EXCEEDED")
-	out, err := h.api.routeMatrix(h.ctx(), RouteMatrixIn{Protocol: "openai-completions", Models: []string{"gpt-x", "missing-model"}})
+	out, err := h.api.routeMatrix(h.ctx(), RouteMatrixIn{Protocol: "openai-completions", Models: []string{"gpt-x", "missing-model"}, AccessKeyIDs: []uint64{10}})
 	if err != nil {
 		t.Fatal(err)
 	}

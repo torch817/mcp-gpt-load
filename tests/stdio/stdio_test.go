@@ -478,6 +478,193 @@ func TestCLIVersionAndCatalog(t *testing.T) {
 	}
 }
 
+// schemaObject is a JSON Schema node decoded as a plain map, because generated
+// schemas use booleans, arrays and objects in places a fixed struct cannot hold.
+type schemaObject map[string]any
+
+func (s schemaObject) properties() map[string]schemaObject {
+	props, _ := s["properties"].(map[string]any)
+	out := map[string]schemaObject{}
+	for name, raw := range props {
+		if value, ok := raw.(map[string]any); ok {
+			out[name] = schemaObject(value)
+		}
+	}
+	return out
+}
+
+func (s schemaObject) required() map[string]bool {
+	out := map[string]bool{}
+	fields, _ := s["required"].([]any)
+	for _, field := range fields {
+		if name, ok := field.(string); ok {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+func (s schemaObject) description() string {
+	text, _ := s["description"].(string)
+	return text
+}
+
+// TestContractSchemasAndLocalRejection covers the rc.67 input-contract repairs:
+// the public schemas must require the fields rc.67 requires, and malformed
+// arguments must be rejected before any upstream request (D1/D2).
+func TestContractSchemasAndLocalRejection(t *testing.T) {
+	fake := fakeapi.New().Seed()
+	defer fake.Close()
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	s := startSession(t, bin, writeConfig(t, dir, fake.URL, "operator"), fake.AuthKey)
+
+	init := s.call("initialize", map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "contract-test", "version": "1"},
+	})
+	if init.Error != nil {
+		t.Fatalf("initialize error: %+v", init.Error)
+	}
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	list := s.call("tools/list", map[string]any{})
+	if list.Error != nil {
+		t.Fatalf("tools/list error: %+v", list.Error)
+	}
+	var toolsResult struct {
+		Tools []struct {
+			Name        string          `json:"name"`
+			InputSchema json.RawMessage `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(list.Result, &toolsResult); err != nil {
+		t.Fatal(err)
+	}
+	schemas := map[string]schemaObject{}
+	for _, tool := range toolsResult.Tools {
+		var schema schemaObject
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatalf("tool %s schema: %v", tool.Name, err)
+		}
+		schemas[tool.Name] = schema
+	}
+	create, ok := schemas["gptload_group_create"]
+	if !ok {
+		t.Fatal("group_create schema missing")
+	}
+	createProps := create.properties()
+	for _, field := range []string{"name", "channel_id", "connection_type", "models"} {
+		if !create.required()[field] {
+			t.Fatalf("group_create must require %s: %v", field, create["required"])
+		}
+	}
+	models, ok := createProps["models"]
+	if !ok {
+		t.Fatal("group_create has no models property")
+	}
+	items, ok := models["items"].(map[string]any)
+	if !ok {
+		t.Fatalf("group_create models has no item schema: %v", models)
+	}
+	modelItems := schemaObject(items)
+	for _, field := range []string{"id", "alias_enabled"} {
+		if !modelItems.required()[field] {
+			t.Fatalf("group model entries must require %s: %v", field, modelItems["required"])
+		}
+	}
+	if description := createProps["connection_type"].description(); !strings.Contains(description, "api_key") {
+		t.Fatalf("connection_type description must name api_key: %q", description)
+	}
+	if description := models.description(); !strings.Contains(description, "required") || strings.Contains(description, "when omitted") {
+		t.Fatalf("models description must state rc.67 requires it: %q", description)
+	}
+
+	inspect, ok := schemas["gptload_route_inspect"]
+	if !ok || !inspect.required()["access_key_id"] {
+		t.Fatalf("route_inspect must require access_key_id: %v", inspect["required"])
+	}
+	matrix, ok := schemas["gptload_route_matrix"]
+	if !ok || !matrix.required()["access_key_ids"] {
+		t.Fatalf("route_matrix must require access_key_ids: %v", matrix["required"])
+	}
+
+	callTool := func(name string, arguments map[string]any) (bool, string) {
+		t.Helper()
+		resp := s.call("tools/call", map[string]any{"name": name, "arguments": arguments})
+		if resp.Error != nil {
+			// Schema validation failures are protocol errors, not tool results.
+			return true, resp.Error.Message
+		}
+		var result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			t.Fatalf("%s result: %v", name, err)
+		}
+		text := ""
+		if len(result.Content) > 0 {
+			text = result.Content[0].Text
+		}
+		return result.IsError, text
+	}
+
+	// Missing models must be rejected locally.
+	if failed, text := callTool("gptload_group_create", map[string]any{
+		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
+	}); !failed {
+		t.Fatalf("group_create without models was accepted: %s", text)
+	}
+	// alias_enabled is required on every entry.
+	if failed, text := callTool("gptload_group_create", map[string]any{
+		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
+		"models": []map[string]any{{"id": "gpt-x"}},
+	}); !failed {
+		t.Fatalf("group_create without alias_enabled was accepted: %s", text)
+	}
+	// alias_enabled=true without alias is a handler-level INVALID_PARAMETER.
+	failed, text := callTool("gptload_group_create", map[string]any{
+		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
+		"models": []map[string]any{{"id": "gpt-x", "alias_enabled": true}},
+	})
+	if !failed || !strings.Contains(text, "INVALID_PARAMETER") {
+		t.Fatalf("alias without alias_enabled must be INVALID_PARAMETER: %s", text)
+	}
+	if n := fake.RequestCount("POST", "/api/groups"); n != 0 {
+		t.Fatalf("malformed group_create reached upstream %d times", n)
+	}
+	// A valid create still works through the real binary.
+	failed, text = callTool("gptload_group_create", map[string]any{
+		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
+		"models": []map[string]any{{"id": "gpt-x", "alias_enabled": false}},
+	})
+	if failed {
+		t.Fatalf("valid group_create failed: %s", text)
+	}
+	if n := fake.RequestCount("POST", "/api/groups"); n != 1 {
+		t.Fatalf("valid create expected one upstream call, got %d", n)
+	}
+
+	// route_inspect without a key must never reach upstream.
+	if failed, text := callTool("gptload_route_inspect", map[string]any{
+		"protocol": "openai-completions", "external_model": "gpt-x",
+	}); !failed {
+		t.Fatalf("route_inspect without access_key_id was accepted: %s", text)
+	}
+	if n := fake.RequestCount("POST", "/api/route/inspect"); n != 0 {
+		t.Fatalf("route_inspect without a key reached upstream %d times", n)
+	}
+	if failed, text := callTool("gptload_route_inspect", map[string]any{
+		"protocol": "openai-completions", "external_model": "gpt-x", "access_key_id": 10,
+	}); failed {
+		t.Fatalf("valid route_inspect failed: %s", text)
+	}
+}
+
 var _ = fmt.Sprintf
 var _ = sync.Mutex{}
 var _ = config.Default

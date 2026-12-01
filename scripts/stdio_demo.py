@@ -90,7 +90,7 @@ def main() -> int:
     print("groups_list ->", sc["pagination"]["total_items"], "groups;",
           [i["name"] for i in sc["data"]["items"]])
 
-    sc = call(5, "gptload_route_inspect", {"protocol": "openai-completions", "external_model": "gpt-x"})
+    sc = call(5, "gptload_route_inspect", {"protocol": "openai-completions", "external_model": "gpt-x", "access_key_id": 10})
     print("route_inspect -> routable", sc["routable"], "revision", sc["snapshot_revision"],
           "groups", len(sc["groups"] or []))
 

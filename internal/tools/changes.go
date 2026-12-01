@@ -522,9 +522,19 @@ func (a *API) executeStep(ctx context.Context, instanceID string, step journal.P
 		env, err := a.groupModelsUpdate(ctx, GroupModelsUpdateIn{InstanceID: instanceID, GroupID: in.GroupID, Models: in.Models})
 		return &env, err
 	case "group_create":
+		var models []GroupModelIn
+		if in.Models != nil {
+			raw, err := json.Marshal(in.Models)
+			if err != nil {
+				return nil, toolErr("PLAN_CORRUPT", "group_create step models cannot be re-encoded")
+			}
+			if err := json.Unmarshal(raw, &models); err != nil {
+				return nil, toolErr("INVALID_PARAMETER", "group_create step models do not match the rc.67 group model document: %s", err.Error())
+			}
+		}
 		env, err := a.groupCreate(ctx, GroupCreateIn{
 			InstanceID: instanceID, Name: in.ConfirmName, ChannelID: in.ChannelID,
-			ConnectionType: in.ConnectionType, Params: in.Params, Models: in.Models,
+			ConnectionType: in.ConnectionType, Params: in.Params, Models: models,
 			Priority: in.Priority, PriceMultiplier: in.PriceMultiplier,
 		})
 		return &env, err

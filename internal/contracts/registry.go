@@ -1,6 +1,6 @@
 // Package contracts declares which tools cover which upstream operations.
 //
-// The table is the evidence that the 94 registered rc.67 route entries are not
+// The table is the evidence that the 93 registered rc.67 route entries are not
 // silently dropped: every entry is either bound to at least one tool or listed
 // here with an explicit internal-only reason.
 package contracts

@@ -7,7 +7,7 @@
 | Project | https://github.com/tbphp/gpt-load |
 | Tag | `v2.0.0-rc.67` |
 | Commit | `92571e687fd7ce31f5f3a7cdb667c26181bc2499` |
-| Control routes | 93 registered `controlRoute(` entries + 1 retired (always 404) |
+| Control routes | 93 registered `controlRoute(` entries (one is the retired 404) |
 | Process routes | 1 unauthenticated `GET /health` |
 
 Note on counts: `grep -c 'controlRoute(' internal/control/http_routes.go` returns 94
@@ -68,6 +68,36 @@ Every other mutation is sent at most once by this server. The header is dropped 
 routes that do not document it, because sending it would imply a guarantee that does
 not exist. Batch and change-set results report per-step status; a partial result is
 never reported as success.
+
+## Required input fields (verified rc.67)
+
+The tool schemas encode the requirements rc.67 actually enforces; a request that
+violates them is rejected locally with `INVALID_PARAMETER` and never reaches upstream.
+
+* `POST /api/groups` (`gptload_group_create`)
+  * `models` is **required** and must be an array (an empty array is valid). rc.67
+    rejects a body without it (`internal/control/group_create.go`).
+  * Every model entry requires a non-empty `id` and an explicit `alias_enabled`
+    boolean; unknown entry fields are rejected. When `alias_enabled` is true the
+    `alias` must be non-empty (`internal/control/group_write.go`).
+  * `connection_type` is `api_key` or `subscription` — never `api` — and must match
+    the single connection type declared by the channel (`gptload_group_options`
+    lists the values).
+  * `priority` is optional; rc.67 stores `0` when it is omitted and rejects `null`
+    or a non-integer. The tool documents that default instead of inventing one.
+  * `name` is optional upstream (a channel-derived default is used); this server
+    asks for it explicitly so the created group is addressable.
+* `POST /api/route/inspect` (`gptload_route_inspect`)
+  * `access_key_id` is **required and non-zero**; rc.67 returns `VALIDATION_FAILED`
+    for a zero id (`internal/control/route_inspect.go`).
+  * `protocol` must be a data-plane protocol and `external_model` must be a valid
+    model name.
+  * `gptload_route_matrix` therefore also requires `access_key_ids` (one or more):
+    every matrix row is a real inspection, so a row without a key cannot exist.
+
+Success envelopes from rc.67 carry `code: 0` (an integer), not the HTTP status.
+Error envelopes carry a string code such as `VALIDATION_FAILED`; the client rejects
+a string code in an HTTP 200 response as an envelope mismatch.
 
 ## Query parameters
 

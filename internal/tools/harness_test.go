@@ -154,7 +154,8 @@ func TestGroupsListCreateAndReadback(t *testing.T) {
 	}
 
 	created := mustOK(t)(h.api.groupCreate(h.ctx(), GroupCreateIn{
-		Name: "gamma", ChannelID: "openai", ConnectionType: "api",
+		Name: "gamma", ChannelID: "openai", ConnectionType: "api_key",
+		Models: []GroupModelIn{{ID: "gpt-x", AliasEnabled: ptr(false)}},
 	}))
 	if created.Key == "" {
 		t.Fatal("create must report the idempotency key it used")
@@ -171,7 +172,8 @@ func TestGroupsListCreateAndReadback(t *testing.T) {
 
 	// Replaying the same key with the same payload returns the same group.
 	again := mustOK(t)(h.api.groupCreate(h.ctx(), GroupCreateIn{
-		Name: "gamma", ChannelID: "openai", ConnectionType: "api", IdempotencyKey: created.Key,
+		Name: "gamma", ChannelID: "openai", ConnectionType: "api_key",
+		Models: []GroupModelIn{{ID: "gpt-x", AliasEnabled: ptr(false)}}, IdempotencyKey: created.Key,
 	}))
 	var replay struct {
 		GroupID uint64 `json:"group_id"`
@@ -183,7 +185,8 @@ func TestGroupsListCreateAndReadback(t *testing.T) {
 
 	// A different payload with the same key is a conflict.
 	_, err := h.api.groupCreate(h.ctx(), GroupCreateIn{
-		Name: "delta", ChannelID: "openai", ConnectionType: "api", IdempotencyKey: created.Key,
+		Name: "delta", ChannelID: "openai", ConnectionType: "api_key",
+		Models: []GroupModelIn{{ID: "gpt-x", AliasEnabled: ptr(false)}}, IdempotencyKey: created.Key,
 	})
 	mustCode(t, err, "IDEMPOTENCY_KEY_REUSED")
 }
@@ -355,7 +358,7 @@ func TestUsageCompareDefaultWindow(t *testing.T) {
 
 func TestRouteInspectTyped(t *testing.T) {
 	h := newHarness(t, config.RoleObserver, false)
-	out, err := h.api.routeInspect(h.ctx(), RouteInspectIn{Protocol: "openai-completions", ExternalModel: "gpt-x"})
+	out, err := h.api.routeInspect(h.ctx(), RouteInspectIn{Protocol: "openai-completions", ExternalModel: "gpt-x", AccessKeyID: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
