@@ -317,7 +317,10 @@ func DescribeDistributions(v DistributionViews) []DistributionTruth {
 					"top %d entities by %s; %q is an aggregate of the remaining entities, not an empty or complete list",
 					DistributionLimit, d.Metric, "other"),
 			}
-			if len(d.Items) > DistributionLimit {
+			// rc.67 returns at most DistributionLimit items plus an Other
+			// aggregate. Either shape means the visible list is not complete,
+			// so Truncated is true whenever items were folded into Other.
+			if len(d.Items) > DistributionLimit || d.Other != nil {
 				t.Truncated = true
 			}
 			out = append(out, t)

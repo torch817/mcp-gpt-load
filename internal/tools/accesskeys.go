@@ -227,6 +227,8 @@ func (a *API) verifyAccessKeyMask(ctx context.Context, instanceID string, id uin
 	if mask == "" {
 		return toolErr("INVALID_PARAMETER", "confirm_masked_key is required")
 	}
+	ctx, cancel := a.durationContext(ctx)
+	defer cancel()
 	for page := 1; page <= 10; page++ {
 		q := url.Values{"page": {strconv.Itoa(page)}, "page_size": {"100"}}
 		env, err := a.read(ctx, instanceID, "control.access-keys.list", nil, q)

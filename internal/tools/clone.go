@@ -55,6 +55,8 @@ func (a *API) collectGroups(ctx context.Context, instanceID string, max int) ([]
 	var items []json.RawMessage
 	var warnings []string
 	truncated := false
+	ctx, cancel := a.durationContext(ctx)
+	defer cancel()
 	pageSize := 100
 	if a.Config.Limits.MaxPageSize < pageSize {
 		pageSize = a.Config.Limits.MaxPageSize
@@ -98,6 +100,8 @@ func (a *API) collectGroups(ctx context.Context, instanceID string, max int) ([]
 
 func (a *API) collectList(ctx context.Context, instanceID, opID string, maxPages int) (json.RawMessage, error) {
 	var all []json.RawMessage
+	ctx, cancel := a.durationContext(ctx)
+	defer cancel()
 	for page := 1; page <= maxPages; page++ {
 		q := toValues(map[string]string{"page": itoa(page), "page_size": "100"})
 		env, err := a.read(ctx, instanceID, opID, nil, q)

@@ -12,7 +12,7 @@
 ```
 MCP client / model  --stdio-->  gpt-load-mcp  --HTTPS+Bearer-->  GPT Load  --TLS-->  providers
                                      |
-                                     +-- owner-only journal (ids/status, no payloads)
+                                     +-- owner-only journal (ids/status, no secret payloads)
                                      +-- owner-only artifacts (secrets, reports, snapshots)
 ```
 

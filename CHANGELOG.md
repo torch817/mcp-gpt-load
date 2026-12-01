@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+* Change sets: a cancelled plan is terminal and can no longer be applied; apply
+  re-reads the target and refuses with `PRECONDITION_FAILED` when the
+  expected-before fingerprint recorded at preview no longer matches, and a failed
+  preflight read means unknown rather than a blind write.
+* Change sets: a step whose URL carries userinfo is refused at preview, so a proxy
+  credential is never written into a plan file.
+* Reconciliation treats only a `NOT_FOUND` readback as proof of absence; auth,
+  rate-limit, timeout and 5xx failures report `unknown`. A plan that was only
+  reconciled is no longer reported as `applied`.
+* The outbound destination policy now runs for every request body (proxy objects,
+  top-level `url`, group `params.base_url`) and for multipart proxy fields, not
+  only probe operations.
+* `gptload_change_preview` validates the rc.67 group model document, so a
+  `group_create`/`group_models_update` step cannot pass preview and fail on apply.
+* `limits.max_duration_ms` bounds plan apply and multi-page scans, and is reported
+  by `gptload_capabilities`/`gptload_policy_status`.
+* Usage distributions report `truncated: true` whenever entities were folded into
+  `Other`, not only when the upstream returns more than five items.
 * `gptload_group_models_update` takes the typed rc.67 group model document
   (`models[]` with `id`, `alias_enabled`, optional `alias`) instead of an untyped
   value: malformed documents are refused locally with no upstream call, and a valid

@@ -3,9 +3,8 @@ package tools
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -240,6 +239,9 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 	view := PlanStepView{Index: index, Op: step.Op}
 	var upstreamOp, target, fingerprint string
 	irreversible := false
+	if err := rejectSecretURLs(index, step); err != nil {
+		return view, "", "", false, "", err
+	}
 	switch step.Op {
 	case "group_settings_update":
 		if step.GroupID == 0 {
@@ -263,12 +265,21 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		if step.GroupID == 0 || step.Models == nil {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: group_id and models are required", index)
 		}
+		if err := validateStepModels(index, step.Models); err != nil {
+			return view, "", "", false, "", err
+		}
 		upstreamOp = "control.groups.models.update"
 		target = "group:" + itoa64(int64(step.GroupID)) + "/models"
 		fingerprint = a.groupFingerprint(ctx, instanceID, step.GroupID)
 	case "group_create":
 		if step.ConfirmName == "" || step.ChannelID == "" || step.ConnectionType == "" {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: name, channel_id and connection_type are required", index)
+		}
+		if step.Models == nil {
+			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: models is required by rc.67 (an empty array is valid)", index)
+		}
+		if err := validateStepModels(index, step.Models); err != nil {
+			return view, "", "", false, "", err
 		}
 		upstreamOp = "control.groups.create"
 		target = "group:new:" + step.ConfirmName
@@ -374,13 +385,66 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 	return view, upstreamOp, target, irreversible, fingerprint, nil
 }
 
+// validateStepModels rejects a model document that the apply path is guaranteed
+// to refuse, so preview and apply agree on what is executable.
+func validateStepModels(index int, raw any) error {
+	models, err := planGroupModels(raw)
+	if err != nil {
+		return toolErr("INVALID_STEP", "step %d: %s", index, AsToolError(err).Message)
+	}
+	if _, err := groupModelsForRequest(models); err != nil {
+		return toolErr("INVALID_STEP", "step %d: %s", index, AsToolError(err).Message)
+	}
+	return nil
+}
+
+// rejectSecretURLs keeps the promise that a plan never carries secret input:
+// a URL with userinfo (a proxy credential) must go through the direct tool.
+func rejectSecretURLs(index int, step ChangeStep) error {
+	encoded, err := json.Marshal(step)
+	if err != nil {
+		return toolErr("INVALID_STEP", "step %d could not be encoded", index)
+	}
+	var doc any
+	if err := json.Unmarshal(encoded, &doc); err != nil {
+		return toolErr("INVALID_STEP", "step %d could not be decoded", index)
+	}
+	if hasSecretURL(doc) {
+		return toolErr("INVALID_STEP",
+			"step %d: a URL carrying userinfo is a credential and cannot be stored in a plan; call the secret-bearing tool directly", index)
+	}
+	return nil
+}
+
+func hasSecretURL(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		for key, child := range x {
+			if s, ok := child.(string); ok && (key == "url" || key == "base_url") {
+				if u, err := url.Parse(s); err == nil && u.User != nil {
+					return true
+				}
+			}
+			if hasSecretURL(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if hasSecretURL(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *API) groupFingerprint(ctx context.Context, instanceID string, groupID uint64) string {
 	env, err := a.read(ctx, instanceID, "control.groups.settings.get", map[string]string{"group_id": itoa64(int64(groupID))}, nil)
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(env.RawData())
-	return hex.EncodeToString(sum[:])
+	return documentFingerprint(env.RawData())
 }
 
 func (a *API) settingsFingerprint(ctx context.Context, instanceID string) string {
@@ -419,6 +483,8 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 	if a.Journal == nil {
 		return ChangeApplyOut{}, toolErr("JOURNAL_DISABLED", "change sets need a journal")
 	}
+	ctx, cancel := a.durationContext(ctx)
+	defer cancel()
 	plan, err := a.Journal.LoadPlan(in.PlanID)
 	if err != nil {
 		return ChangeApplyOut{}, toolErr("PLAN_NOT_FOUND", "%s", err.Error())
@@ -428,6 +494,9 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 	}
 	entries, _ := a.Journal.Entries(plan.ID, 0)
 	for _, e := range entries {
+		if e.Operation == "plan.cancel" && e.Status == journal.StatusCancelled {
+			return ChangeApplyOut{}, toolErr("PLAN_CANCELLED", "plan %s was cancelled and is terminal; create a new preview", plan.ID)
+		}
 		if e.Status == journal.StatusRunning || e.Status == journal.StatusApplied || e.Status == journal.StatusUnknown {
 			return ChangeApplyOut{}, toolErr("PLAN_ALREADY_STARTED", "plan %s already has executed steps; use gptload_operation_reconcile", plan.ID)
 		}
@@ -500,6 +569,68 @@ func stepStatus(s string) journal.Status {
 	return journal.StatusFailed
 }
 
+// durationContext bounds one tool call by limits.max_duration_ms.
+func (a *API) durationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ms := a.Config.Limits.MaxDurationMS
+	if ms <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+}
+
+// checkExpectedBefore re-reads the object a step will overwrite and compares it
+// with the fingerprint recorded at preview time. A read that fails or produces
+// no fingerprint is unknown, so the write is refused rather than applied blind.
+func (a *API) checkExpectedBefore(ctx context.Context, instanceID string, step journal.PlanStep) error {
+	if step.ExpectedBefore == "" {
+		return nil
+	}
+	got, err := a.fingerprintForStep(ctx, instanceID, step)
+	if err != nil {
+		te := AsToolError(err)
+		return &ToolError{Code: "PRECONDITION_READ_FAILED",
+			Message: "the object could not be re-read before the write; refusing to apply blind",
+			Details: mustJSON(map[string]string{"read_error": te.Code})}
+	}
+	if got == "" {
+		return toolErr("PRECONDITION_UNAVAILABLE", "no fingerprint is available for step %d; refusing to overwrite an unverified object", step.Index)
+	}
+	if got != step.ExpectedBefore {
+		return &ToolError{Code: "PRECONDITION_FAILED",
+			Message: "the object changed since the plan was previewed; re-read it and create a new plan",
+			Details: mustJSON(map[string]string{"expected": step.ExpectedBefore, "observed": got})}
+	}
+	return nil
+}
+
+// isNotFound reports whether a readback failed because the object is absent.
+func isNotFound(err error) bool {
+	code := AsToolError(err).Code
+	return code == "UPSTREAM_NOT_FOUND" || code == "NOT_FOUND"
+}
+
+func (a *API) fingerprintForStep(ctx context.Context, instanceID string, step journal.PlanStep) (string, error) {
+	var in ChangeStep
+	if err := json.Unmarshal(step.Body, &in); err != nil {
+		return "", toolErr("PLAN_CORRUPT", "step %d payload is not decodable", step.Index)
+	}
+	switch step.Op {
+	case "group_settings_update", "group_channel_update", "group_models_update", "group_delete":
+		env, err := a.read(ctx, instanceID, "control.groups.settings.get", map[string]string{"group_id": itoa64(int64(in.GroupID))}, nil)
+		if err != nil {
+			return "", err
+		}
+		return documentFingerprint(env.RawData()), nil
+	case "settings_update":
+		env, err := a.read(ctx, instanceID, "control.settings.get", nil, nil)
+		if err != nil {
+			return "", err
+		}
+		return fingerprintOf(env.RawData(), "values"), nil
+	}
+	return "", toolErr("PRECONDITION_UNAVAILABLE", "step op %q has no fingerprint source", step.Op)
+}
+
 // planGroupModels decodes the untyped models member of a change step into the
 // typed rc.67 group model document. Plan JSON is the only place the document
 // stays untyped, so this is where it is checked before a handler sees it.
@@ -524,6 +655,9 @@ func (a *API) executeStep(ctx context.Context, instanceID string, step journal.P
 	var in ChangeStep
 	if err := json.Unmarshal(step.Body, &in); err != nil {
 		return nil, toolErr("PLAN_CORRUPT", "step %d payload is not decodable", step.Index)
+	}
+	if err := a.checkExpectedBefore(ctx, instanceID, step); err != nil {
+		return nil, err
 	}
 	switch step.Op {
 	case "group_settings_update":
@@ -635,9 +769,15 @@ func (a *API) changeStatus(ctx context.Context, in PlanStatusIn) (PlanStatusOut,
 		switch e.Status {
 		case journal.StatusRunning:
 			status = "running"
-		case journal.StatusApplied, journal.StatusReconciled:
+		case journal.StatusApplied:
 			if status == "planned" || status == "running" {
 				status = "applied"
+			}
+		case journal.StatusReconciled:
+			// Reconciliation reads state; it is not an apply. A plan that was
+			// only reconciled was never executed, so its state is unknown.
+			if status == "planned" || status == "running" {
+				status = "unknown"
 			}
 		case journal.StatusPartial:
 			status = "partial"
@@ -791,23 +931,35 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 		switch step.Op {
 		case "group_delete":
 			_, gerr := a.groupGet(ctx, GroupIn{InstanceID: plan.Instance, GroupID: in.GroupID})
-			if gerr != nil {
-				rec.Observed = "group_absent"
-				rec.Verdict = "verified"
-				rec.Detail = "the group is not readable, consistent with a completed delete"
-			} else {
+			switch {
+			case gerr == nil:
 				rec.Observed = "group_present"
 				rec.Verdict = "not_verified"
 				rec.Detail = "the group still exists: the delete did not take effect"
+			case isNotFound(gerr):
+				rec.Observed = "group_absent"
+				rec.Verdict = "verified"
+				rec.Detail = "the group is not readable, consistent with a completed delete"
+			default:
+				rec.Observed = "unreadable"
+				rec.Verdict = "unknown"
+				rec.Detail = "the readback failed with " + AsToolError(gerr).Code + "; absence is not proven"
 			}
 		case "credential_delete":
 			_, cerr := a.credentialGet(ctx, CredentialIn{InstanceID: plan.Instance, GroupID: in.GroupID, CredentialID: in.CredentialID})
-			if cerr != nil {
-				rec.Observed = "credential_absent"
-				rec.Verdict = "verified"
-			} else {
+			switch {
+			case cerr == nil:
 				rec.Observed = "credential_present"
 				rec.Verdict = "not_verified"
+				rec.Detail = "the credential still exists: the delete did not take effect"
+			case isNotFound(cerr):
+				rec.Observed = "credential_absent"
+				rec.Verdict = "verified"
+				rec.Detail = "the credential is not readable, consistent with a completed delete"
+			default:
+				rec.Observed = "unreadable"
+				rec.Verdict = "unknown"
+				rec.Detail = "the readback failed with " + AsToolError(cerr).Code + "; absence is not proven"
 			}
 		case "group_settings_update", "group_channel_update", "group_models_update":
 			env, gerr := a.groupSettingsGet(ctx, GroupIn{InstanceID: plan.Instance, GroupID: in.GroupID})

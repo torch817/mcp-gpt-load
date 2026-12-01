@@ -286,10 +286,8 @@ func (a *API) invoke(ctx context.Context, instanceID, opID string, params map[st
 	if err != nil {
 		return nil, nil, err
 	}
-	if op.Probe() {
-		if err := a.guardProbeTargets(op, body); err != nil {
-			return nil, nil, err
-		}
+	if err := a.guardBodyTargets(body); err != nil {
+		return nil, nil, err
 	}
 	if query == nil {
 		query = url.Values{}
@@ -308,6 +306,9 @@ func (a *API) invokeMultipart(ctx context.Context, instanceID, opID string, mp *
 	if err != nil {
 		return nil, err
 	}
+	if err := a.guardMultipartTargets(mp); err != nil {
+		return nil, err
+	}
 	resp, err := inst.Client.Do(ctx, client.Call{Op: op, Multipart: mp, NoRetry: true})
 	if err != nil {
 		return nil, err
@@ -315,7 +316,33 @@ func (a *API) invokeMultipart(ctx context.Context, instanceID, opID string, mp *
 	return a.newEnvelope(inst, op, resp, packed), nil
 }
 
-func (a *API) guardProbeTargets(op compat.Operation, body any) error {
+// guardMultipartTargets applies the destination policy to a multipart proxy
+// field, which reaches GPT Load as a JSON string rather than a request body.
+func (a *API) guardMultipartTargets(mp *client.Multipart) error {
+	if mp == nil {
+		return nil
+	}
+	raw := mp.Fields["proxy"]
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var proxy struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(raw), &proxy); err != nil {
+		return toolErr("INVALID_PARAMETER", "proxy must be an object with an optional url")
+	}
+	if proxy.URL != "" {
+		return a.Policy.CheckTarget(proxy.URL)
+	}
+	return nil
+}
+
+// guardBodyTargets validates every outbound destination carried in a request
+// body: proxy objects, a top-level url, and group params carrying a base URL.
+// It runs for every operation, not only probes, because ordinary mutations can
+// also make GPT Load dial an address.
+func (a *API) guardBodyTargets(body any) error {
 	if body == nil {
 		return nil
 	}
@@ -323,20 +350,26 @@ func (a *API) guardProbeTargets(op compat.Operation, body any) error {
 	if err != nil {
 		return nil
 	}
-	var probe struct {
+	var carriers struct {
 		Proxy *struct {
 			URL string `json:"url"`
 		} `json:"proxy"`
-		URL string `json:"url"`
+		URL    string         `json:"url"`
+		Params map[string]any `json:"params"`
 	}
-	_ = json.Unmarshal(raw, &probe)
-	if probe.Proxy != nil && probe.Proxy.URL != "" {
-		if err := a.Policy.CheckTarget(probe.Proxy.URL); err != nil {
+	_ = json.Unmarshal(raw, &carriers)
+	if carriers.Proxy != nil && carriers.Proxy.URL != "" {
+		if err := a.Policy.CheckTarget(carriers.Proxy.URL); err != nil {
 			return err
 		}
 	}
-	if probe.URL != "" {
-		if err := a.Policy.CheckTarget(probe.URL); err != nil {
+	if carriers.URL != "" {
+		if err := a.Policy.CheckTarget(carriers.URL); err != nil {
+			return err
+		}
+	}
+	if base, ok := carriers.Params["base_url"].(string); ok && base != "" {
+		if err := a.Policy.CheckTarget(base); err != nil {
 			return err
 		}
 	}

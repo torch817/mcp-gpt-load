@@ -1,6 +1,7 @@
 // Package journal is the small durable record this server keeps about its own
-// mutation attempts. It never stores secrets, request bodies or upstream
-// payloads: only ids, statuses, hashes and stable error codes.
+// mutation attempts. Plans store the typed step definition (ids, target fields
+// and the operation body minus secret input); the journal stores only ids,
+// statuses, hashes and stable error codes. Secrets never enter either.
 package journal
 
 import (
