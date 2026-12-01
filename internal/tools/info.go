@@ -72,7 +72,7 @@ func (a *API) serverInfo(ctx context.Context, in InstanceIn) (ServerInfoOut, err
 	return ServerInfoOut{
 		ServerName:    a.Config.ServerName,
 		ServerVersion: a.Version,
-		Protocol:      "2025-06-18",
+		Protocol:      "2025-11-25",
 		Release:       compat.Release,
 		RouteCount:    compat.Count(),
 		ToolCount:     len(contracts.Tools()),

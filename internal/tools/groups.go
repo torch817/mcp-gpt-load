@@ -111,7 +111,7 @@ type GroupCreateIn struct {
 	Name                string         `json:"name" jsonschema:"group name"`
 	ChannelID           string         `json:"channel_id" jsonschema:"channel descriptor id, see gptload_channels_list"`
 	ConnectionType      string         `json:"connection_type" jsonschema:"channel connection type: api_key or subscription; it must match the channel (see gptload_channels_list)"`
-	Priority            *int32         `json:"priority,omitempty" jsonschema:"optional priority (higher wins); rc.67 defaults to 0 when omitted and rejects null"`
+	Priority            *int32         `json:"priority,omitempty" jsonschema:"optional priority (higher wins); rc.67 rejects null, so an explicit null is dropped here and rc.67 applies its 0 default"`
 	PriceMultiplier     *string        `json:"price_multiplier,omitempty" jsonschema:"decimal price multiplier string"`
 	Params              any            `json:"params,omitempty" jsonschema:"channel-specific parameters object, taken verbatim from the channel descriptor"`
 	Models              []GroupModelIn `json:"models" jsonschema:"required rc.67 group model document; may be an empty array, but every entry needs id and alias_enabled"`
@@ -218,7 +218,7 @@ func (a *API) groupCreate(ctx context.Context, in GroupCreateIn) (Envelope, erro
 type GroupSettingsUpdateIn struct {
 	InstanceID          string  `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	GroupID             uint64  `json:"group_id" jsonschema:"GPT Load group id"`
-	Priority            *int32  `json:"priority,omitempty"`
+	Priority            *int32  `json:"priority,omitempty" jsonschema:"optional priority (higher wins); rc.67 rejects null, so an explicit null is dropped here and leaves the stored priority unchanged"`
 	PriceMultiplier     *string `json:"price_multiplier,omitempty" jsonschema:"decimal multiplier string, never a float"`
 	Name                *string `json:"name,omitempty"`
 	Params              any     `json:"params,omitempty" jsonschema:"full replacement params object"`
@@ -318,20 +318,21 @@ func (a *API) groupChannelUpdate(ctx context.Context, in GroupChannelUpdateIn) (
 }
 
 type GroupModelsUpdateIn struct {
-	InstanceID string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
-	GroupID    uint64 `json:"group_id" jsonschema:"GPT Load group id"`
-	Models     any    `json:"models" jsonschema:"models document exactly as accepted by rc.67 (array of group model objects)"`
+	InstanceID string         `json:"instance_id,omitempty" jsonschema:"configured instance id"`
+	GroupID    uint64         `json:"group_id" jsonschema:"GPT Load group id"`
+	Models     []GroupModelIn `json:"models" jsonschema:"required rc.67 group model document that replaces the current one; may be an empty array, but every entry needs a non-empty id and an explicit alias_enabled (alias must be non-empty when it is true, and unknown entry fields are rejected)"`
 }
 
 func (a *API) groupModelsUpdate(ctx context.Context, in GroupModelsUpdateIn) (Envelope, error) {
-	if in.Models == nil {
-		return Envelope{}, toolErr("INVALID_PARAMETER", "models document is required")
+	models, err := groupModelsForRequest(in.Models)
+	if err != nil {
+		return Envelope{}, err
 	}
 	p, err := groupParams(in.GroupID)
 	if err != nil {
 		return Envelope{}, err
 	}
-	body := map[string]any{"models": in.Models}
+	body := map[string]any{"models": models}
 	env, err := a.mutate(ctx, in.InstanceID, "control.groups.models.update", p, body, "", "control.groups.models.get", p)
 	if err != nil {
 		return Envelope{}, err

@@ -40,6 +40,7 @@ go test ./...
 go test -race ./...
 go build -trimpath -o dist/gpt-load-mcp ./cmd/gpt-load-mcp
 ./dist/gpt-load-mcp catalog   # must print the coverage confirmation
+bash scripts/secret-scan.sh   # pinned gitleaks, self-test plus full-history scan
 ```
 
 CI runs the same commands. A change that weakens a test to make it pass will be

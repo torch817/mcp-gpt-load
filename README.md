@@ -20,7 +20,7 @@ model of what it does *not* know.
 
 | Area | State |
 |---|---|
-| Transport | stdio (newline-delimited JSON-RPC, MCP `2025-06-18`) |
+| Transport | stdio (newline-delimited JSON-RPC; MCP `2024-11-05` … `2025-11-25` negotiated, newest served `2025-11-25`) |
 | Verified upstream | GPT Load `2.0.0-rc.67` |
 | Tools | 115 typed tools over 93 control routes + the process health route |
 | Tests | unit + integration against a local fake API, `go test ./...`, `-race` clean |

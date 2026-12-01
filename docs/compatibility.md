@@ -72,7 +72,9 @@ never reported as success.
 ## Required input fields (verified rc.67)
 
 The tool schemas encode the requirements rc.67 actually enforces; a request that
-violates them is rejected locally with `INVALID_PARAMETER` and never reaches upstream.
+violates them is refused before any upstream call. Schema violations surface as a
+JSON-RPC error (`-32602`), handler-level violations as a tool result with code
+`INVALID_PARAMETER`; either way the request never reaches upstream.
 
 * `POST /api/groups` (`gptload_group_create`)
   * `models` is **required** and must be an array (an empty array is valid). rc.67
@@ -84,9 +86,24 @@ violates them is rejected locally with `INVALID_PARAMETER` and never reaches ups
     the single connection type declared by the channel (`gptload_group_options`
     lists the values).
   * `priority` is optional; rc.67 stores `0` when it is omitted and rejects `null`
-    or a non-integer. The tool documents that default instead of inventing one.
+    or a non-integer. See [priority normalization](#priority-normalization).
   * `name` is optional upstream (a channel-derived default is used); this server
     asks for it explicitly so the created group is addressable.
+* `PUT /api/groups/:id/models` (`gptload_group_models_update`)
+  * `models` is the **full replacement document** and is required; it must be an
+    array (an empty array clears the document). rc.67 rejects a missing or `null`
+    value (`internal/control/group_write.go`, `group_models.go`).
+  * Each entry is decoded with unknown fields disallowed and must carry a non-empty
+    `id` and an explicit `alias_enabled`. When `alias_enabled` is true, `alias`
+    must be non-empty; when it is false, `alias` is dropped, not stored.
+  * `id` and `alias` are trimmed. Duplicate `(client_model, id)` pairs are collapsed
+    by rc.67; this server forwards the document unchanged otherwise and reports the
+    deduplicated result in the readback.
+  * The response is `{items, total, pending}` where each item carries `id`, `alias`,
+    `alias_enabled` (derived from a non-empty alias), `client_model` (the alias when
+    enabled, otherwise the id) and `pricing_status`. The readback is a separate
+    `GET`, not an atomic verification.
+  * This route takes no `Idempotency-Key` in rc.67; a retry re-sends the document.
 * `POST /api/route/inspect` (`gptload_route_inspect`)
   * `access_key_id` is **required and non-zero**; rc.67 returns `VALIDATION_FAILED`
     for a zero id (`internal/control/route_inspect.go`).
@@ -98,6 +115,54 @@ violates them is rejected locally with `INVALID_PARAMETER` and never reaches ups
 Success envelopes from rc.67 carry `code: 0` (an integer), not the HTTP status.
 Error envelopes carry a string code such as `VALIDATION_FAILED`; the client rejects
 a string code in an HTTP 200 response as an envelope mismatch.
+
+## Priority normalization
+
+rc.67 rejects `"priority": null` with `400 VALIDATION_FAILED` and accepts only an
+int32 integer. This server types `priority` as an optional integer, so a client that
+sends an explicit JSON `null` gets it dropped from the request body before anything
+is sent:
+
+| Call | `null` behaves as | rc.67 then |
+|---|---|---|
+| `gptload_group_create` | omitted | stores the `0` default |
+| `gptload_group_settings_update` | omitted | leaves the stored priority unchanged |
+
+This is normalization, not acceptance: nothing that rc.67 rejects is forwarded. It is
+also not a way to clear a priority — use `priority: 0`. The same rule applies to a
+change-set step's `priority`. Pinned by
+`tests/stdio.TestContractSchemasAndLocalRejection`.
+
+## MCP protocol versions
+
+The stdio transport is served by `github.com/modelcontextprotocol/go-sdk` v1.9.0. Its
+legacy `initialize` negotiation is what this server exposes, and it is pinned by
+`tests/stdio.TestProtocolVersionNegotiation`:
+
+| Client requests | Negotiated |
+|---|---|
+| `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` | echoed unchanged |
+| anything newer or unknown (e.g. `2099-01-01`) | `2025-11-25`, no handshake error |
+
+`gptload_server_info.mcp_protocol` reports the newest version served this way
+(`2025-11-25`); the per-session version is the one echoed by `initialize`. The go-sdk
+also knows the sessionless `2026-07-28` protocol, but this server never advertises it
+through `initialize` and nothing here depends on it. A SDK upgrade that changes the
+table above fails the pinning test instead of changing behaviour silently.
+
+## Secret scanning
+
+`scripts/secret-scan.sh` proves the pinned gitleaks scanner actually runs: it
+generates a synthetic GitHub-token-shaped value at runtime in a temporary directory,
+asserts the scanner fails on it with the `github-pat` rule, then scans the full git
+history of the repository. The binary is pinned by version and tarball sha256
+(`8.30.1`), and the version reported at runtime must match.
+
+`.gitleaks.toml` extends the default rules and contains one match-scoped exclusion for
+the synthetic fixture string `ak-live-abcdef123456` from the initial import (the local
+fake API's stand-in access key, since replaced in the working tree). It is not a path
+exclusion: any other finding in that file or anywhere else still fails the scan, and
+the self-test proves a newly generated token in a temporary tree is still reported.
 
 ## Query parameters
 

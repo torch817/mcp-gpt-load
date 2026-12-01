@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+* `gptload_group_models_update` takes the typed rc.67 group model document
+  (`models[]` with `id`, `alias_enabled`, optional `alias`) instead of an untyped
+  value: malformed documents are refused locally with no upstream call, and a valid
+  document is trimmed and normalized the way rc.67 does (alias dropped when
+  `alias_enabled` is false).
+* `docs/compatibility.md` documents the `PUT /api/groups/:id/models` contract, the
+  `priority: null` → omitted normalization, and the MCP protocol versions the server
+  negotiates; `tests/stdio` pins the model-update rejection/forwarding behaviour and
+  the protocol negotiation table.
+* CI runs a version-pinned gitleaks scan over the repository, and
+  `scripts/secret-scan.sh` proves the scanner fails on a synthetic token.
+* The coverage-table CI step no longer hides a failing `catalog` command behind a
+  pipe (`bash` with `pipefail` + an explicit output file).
+
 ## 0.1.0 — 2026-12-01
 
 First implementation.

@@ -298,7 +298,7 @@ func TestAccessKeyDeleteVerifiesMask(t *testing.T) {
 	h := newHarness(t, config.RoleAdmin, false)
 	_, err := h.api.accessKeyDelete(h.ctx(), AccessKeyDeleteIn{ID: 10, ConfirmMask: "wrong"})
 	mustCode(t, err, "CONFIRMATION_MISMATCH")
-	mustOK(t)(h.api.accessKeyDelete(h.ctx(), AccessKeyDeleteIn{ID: 10, ConfirmMask: "ak-l***3456"}))
+	mustOK(t)(h.api.accessKeyDelete(h.ctx(), AccessKeyDeleteIn{ID: 10, ConfirmMask: "ak-f***3456"}))
 	if _, ok := h.fake.Keys[10]; ok {
 		t.Fatal("access key was not deleted")
 	}

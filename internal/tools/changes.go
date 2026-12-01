@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -110,7 +111,7 @@ type ChangeStep struct {
 	Settings          map[string]any `json:"settings,omitempty" jsonschema:"keyed settings document for the global settings_update op only"`
 	ChannelID         string         `json:"channel_id,omitempty"`
 	ConfirmSameTarget bool           `json:"confirm_same_target,omitempty"`
-	Models            any            `json:"models,omitempty"`
+	Models            any            `json:"models,omitempty" jsonschema:"group_create and group_models_update: rc.67 group model array; every entry needs id and alias_enabled"`
 	Name              *string        `json:"name,omitempty"`
 	Status            *string        `json:"status,omitempty"`
 	Enabled           *bool          `json:"enabled,omitempty" jsonschema:"group_settings_update: enable/disable the group"`
@@ -499,6 +500,26 @@ func stepStatus(s string) journal.Status {
 	return journal.StatusFailed
 }
 
+// planGroupModels decodes the untyped models member of a change step into the
+// typed rc.67 group model document. Plan JSON is the only place the document
+// stays untyped, so this is where it is checked before a handler sees it.
+func planGroupModels(raw any) ([]GroupModelIn, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil, toolErr("PLAN_CORRUPT", "step models cannot be re-encoded")
+	}
+	var models []GroupModelIn
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&models); err != nil {
+		return nil, toolErr("INVALID_PARAMETER", "step models do not match the rc.67 group model document: %s", err.Error())
+	}
+	return models, nil
+}
+
 func (a *API) executeStep(ctx context.Context, instanceID string, step journal.PlanStep) (*Envelope, error) {
 	var in ChangeStep
 	if err := json.Unmarshal(step.Body, &in); err != nil {
@@ -519,18 +540,16 @@ func (a *API) executeStep(ctx context.Context, instanceID string, step journal.P
 		})
 		return &env, err
 	case "group_models_update":
-		env, err := a.groupModelsUpdate(ctx, GroupModelsUpdateIn{InstanceID: instanceID, GroupID: in.GroupID, Models: in.Models})
+		models, err := planGroupModels(in.Models)
+		if err != nil {
+			return nil, err
+		}
+		env, err := a.groupModelsUpdate(ctx, GroupModelsUpdateIn{InstanceID: instanceID, GroupID: in.GroupID, Models: models})
 		return &env, err
 	case "group_create":
-		var models []GroupModelIn
-		if in.Models != nil {
-			raw, err := json.Marshal(in.Models)
-			if err != nil {
-				return nil, toolErr("PLAN_CORRUPT", "group_create step models cannot be re-encoded")
-			}
-			if err := json.Unmarshal(raw, &models); err != nil {
-				return nil, toolErr("INVALID_PARAMETER", "group_create step models do not match the rc.67 group model document: %s", err.Error())
-			}
+		models, err := planGroupModels(in.Models)
+		if err != nil {
+			return nil, err
 		}
 		env, err := a.groupCreate(ctx, GroupCreateIn{
 			InstanceID: instanceID, Name: in.ConfirmName, ChannelID: in.ChannelID,

@@ -160,7 +160,7 @@ func (s *Server) Seed() *Server {
 	s.Groups[1] = g
 	s.Groups[2] = &Group{ID: 2, Name: "beta", ChannelID: "anthropic", ConnectionType: "api_key", Priority: 5, PriceMultiplier: "1.0",
 		Enabled: true, Params: json.RawMessage(`{}`), Credentials: map[uint64]*Credential{}}
-	s.Keys[10] = &AccessKey{ID: 10, Name: "client-a", Key: "ak-live-abcdef123456", MaskedKey: "ak-l***3456", Status: "active"}
+	s.Keys[10] = &AccessKey{ID: 10, Name: "client-a", Key: "ak-fixture-000000003456", MaskedKey: "ak-f***3456", Status: "active"}
 	s.Prices[20] = &Price{ID: 20, Channel: "openai", Model: "gpt-x", Input: "0.000001", Output: "0.000002"}
 	s.Proxies[30] = &Proxy{ID: 30, Name: "egress", URL: "http://user:pass@proxy.example.test:3128", DisplayURL: "http://proxy.example.test:3128", Enabled: true}
 	s.nextID = 100
@@ -523,20 +523,27 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request, path string
 		s.mu.Unlock()
 		writeData(w, map[string]any{"ok": true})
 	case rest == "models" && r.Method == "GET":
-		models := g.Models
-		if models == nil {
-			models = []json.RawMessage{}
-		}
-		writeData(w, map[string]any{"items": models, "total": len(models), "pending": 0})
+		s.mu.Lock()
+		models := append([]json.RawMessage(nil), g.Models...)
+		s.mu.Unlock()
+		writeData(w, groupModelsDocument(models))
 	case rest == "models" && r.Method == "PUT":
 		var payload struct {
-			Models []json.RawMessage `json:"models"`
+			Models json.RawMessage `json:"models"`
 		}
-		_ = json.Unmarshal(body, &payload)
+		if err := json.Unmarshal(body, &payload); err != nil {
+			writeErr(w, 422, "VALIDATION_FAILED", "request body does not match the rc.67 group models update document")
+			return
+		}
+		models, problem := decodeGroupModelEntries(payload.Models)
+		if problem != "" {
+			writeErr(w, 422, "VALIDATION_FAILED", problem)
+			return
+		}
 		s.mu.Lock()
-		g.Models = payload.Models
+		g.Models = models
 		s.mu.Unlock()
-		writeData(w, map[string]any{"ok": true})
+		writeData(w, groupModelsDocument(models))
 	case rest == "credentials" && r.Method == "GET":
 		s.mu.Lock()
 		items := []any{}
@@ -841,14 +848,31 @@ func decodeGroupCreate(body []byte) (groupCreateRequest, string, string) {
 		}
 		create.priority = &priority
 	}
-	rawModels := bytes.TrimSpace(wire.Models)
+	models, problem := decodeGroupModelEntries(wire.Models)
+	if problem != "" {
+		return groupCreateRequest{}, "VALIDATION_FAILED", problem
+	}
+	create.models = models
+	return create, "", ""
+}
+
+// decodeGroupModelEntries applies the rc.67 group model entry contract that
+// both POST /api/groups and PUT /api/groups/:id/models enforce: the value must
+// be a non-null array, every entry rejects unknown fields and requires a
+// non-empty id plus an explicit alias_enabled, alias must be non-empty when
+// alias_enabled is true, and duplicate (client_model,id) pairs are dropped
+// (internal/control/group_write.go).
+func decodeGroupModelEntries(rawModels json.RawMessage) ([]json.RawMessage, string) {
+	rawModels = bytes.TrimSpace(rawModels)
 	if len(rawModels) == 0 || bytes.Equal(rawModels, []byte("null")) {
-		return groupCreateRequest{}, "VALIDATION_FAILED", "models is required"
+		return nil, "models is required"
 	}
 	var entries []json.RawMessage
 	if err := json.Unmarshal(rawModels, &entries); err != nil {
-		return groupCreateRequest{}, "VALIDATION_FAILED", "models must be an array"
+		return nil, "models must be an array"
 	}
+	models := make([]json.RawMessage, 0, len(entries))
+	seen := make(map[[2]string]struct{}, len(entries))
 	for i, raw := range entries {
 		var entry struct {
 			ID           string `json:"id"`
@@ -858,26 +882,62 @@ func decodeGroupCreate(body []byte) (groupCreateRequest, string, string) {
 		entryDecoder := json.NewDecoder(bytes.NewReader(raw))
 		entryDecoder.DisallowUnknownFields()
 		if err := entryDecoder.Decode(&entry); err != nil {
-			return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d] is not a valid group model entry: %s", i, err.Error())
+			return nil, fmt.Sprintf("models[%d] is not a valid group model entry: %s", i, err.Error())
 		}
 		id := strings.TrimSpace(entry.ID)
 		if id == "" {
-			return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d].id must not be empty", i)
+			return nil, fmt.Sprintf("models[%d].id must not be empty", i)
 		}
 		if entry.AliasEnabled == nil {
-			return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d].alias_enabled is required", i)
+			return nil, fmt.Sprintf("models[%d].alias_enabled is required", i)
 		}
 		alias := ""
 		if *entry.AliasEnabled {
 			alias = strings.TrimSpace(entry.Alias)
 			if alias == "" {
-				return groupCreateRequest{}, "VALIDATION_FAILED", fmt.Sprintf("models[%d].alias must not be empty when alias_enabled is true", i)
+				return nil, fmt.Sprintf("models[%d].alias must not be empty when alias_enabled is true", i)
 			}
 		}
+		external := alias
+		if external == "" {
+			external = id
+		}
+		mapping := [2]string{external, id}
+		if _, duplicate := seen[mapping]; duplicate {
+			continue
+		}
+		seen[mapping] = struct{}{}
 		normalized, _ := json.Marshal(map[string]any{"id": id, "alias": alias})
-		create.models = append(create.models, normalized)
+		models = append(models, normalized)
 	}
-	return create, "", ""
+	return models, ""
+}
+
+// groupModelsDocument renders the stored document the way rc.67's
+// GroupModelsResponse does: alias_enabled is derived from a non-empty alias and
+// client_model falls back to the upstream id (internal/control/group_models.go).
+func groupModelsDocument(models []json.RawMessage) map[string]any {
+	items := make([]any, 0, len(models))
+	pending := 0
+	for _, raw := range models {
+		var entry struct {
+			ID    string `json:"id"`
+			Alias string `json:"alias"`
+		}
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			continue
+		}
+		item := map[string]any{
+			"id": entry.ID, "alias": entry.Alias, "alias_enabled": entry.Alias != "",
+			"client_model": entry.ID, "pricing_status": "pending",
+		}
+		if entry.Alias != "" {
+			item["client_model"] = entry.Alias
+		}
+		pending++
+		items = append(items, item)
+	}
+	return map[string]any{"items": items, "total": len(items), "pending": pending}
 }
 
 func (s *Server) handleRouteInspect(w http.ResponseWriter, body []byte) {

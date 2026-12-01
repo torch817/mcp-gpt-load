@@ -28,6 +28,19 @@ jobs:
       - name: build
         run: CGO_ENABLED=0 go build -trimpath -o dist/gpt-load-mcp ./cmd/gpt-load-mcp
       - name: coverage table
-        run: ./dist/gpt-load-mcp catalog | tail -1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./dist/gpt-load-mcp catalog > "$RUNNER_TEMP/coverage.md"
+          tail -1 "$RUNNER_TEMP/coverage.md"
       - name: version
         run: ./dist/gpt-load-mcp version
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks self-test and full-history scan
+        run: bash scripts/secret-scan.sh

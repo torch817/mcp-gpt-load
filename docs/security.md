@@ -99,7 +99,10 @@ that carry a base URL, auth stage proxy) are checked before the call:
 * secret reveal never puts the payload into the tool envelope;
 * request bodies are stripped from log results unless the role is `secret-operator`;
 * unknown versions and missing roles produce stable denials, not silent success;
-* a dropped response after commit yields `unknown` and reconciliation, never `applied`.
+* a dropped response after commit yields `unknown` and reconciliation, never `applied`;
+* the repository itself is scanned by a version-pinned gitleaks build
+  (`scripts/secret-scan.sh`), and the same script proves the scanner fails on a
+  runtime-generated synthetic token before it scans the tree.
 
 These are unit/integration tests against a local fake API. They are not a production
 security audit of a live GPT Load deployment.

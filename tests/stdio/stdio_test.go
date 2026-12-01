@@ -509,26 +509,34 @@ func (s schemaObject) description() string {
 	return text
 }
 
-// TestContractSchemasAndLocalRejection covers the rc.67 input-contract repairs:
-// the public schemas must require the fields rc.67 requires, and malformed
-// arguments must be rejected before any upstream request (D1/D2).
-func TestContractSchemasAndLocalRejection(t *testing.T) {
-	fake := fakeapi.New().Seed()
-	defer fake.Close()
-	bin := buildBinary(t)
-	dir := t.TempDir()
-	s := startSession(t, bin, writeConfig(t, dir, fake.URL, "operator"), fake.AuthKey)
-
-	init := s.call("initialize", map[string]any{
-		"protocolVersion": "2025-06-18",
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "contract-test", "version": "1"},
-	})
-	if init.Error != nil {
-		t.Fatalf("initialize error: %+v", init.Error)
+// toolCall invokes a tool and reports whether it failed plus the first text
+// content block. Schema validation failures surface as JSON-RPC protocol
+// errors, so both error shapes count as a failure here.
+func (s *session) toolCall(name string, arguments map[string]any) (bool, string) {
+	s.t.Helper()
+	resp := s.call("tools/call", map[string]any{"name": name, "arguments": arguments})
+	if resp.Error != nil {
+		return true, resp.Error.Message
 	}
-	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	var result struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		s.t.Fatalf("%s result: %v", name, err)
+	}
+	text := ""
+	if len(result.Content) > 0 {
+		text = result.Content[0].Text
+	}
+	return result.IsError, text
+}
 
+// toolSchemas lists the tools once and returns their decoded input schemas.
+func toolSchemas(t *testing.T, s *session) map[string]schemaObject {
+	t.Helper()
 	list := s.call("tools/list", map[string]any{})
 	if list.Error != nil {
 		t.Fatalf("tools/list error: %+v", list.Error)
@@ -550,6 +558,30 @@ func TestContractSchemasAndLocalRejection(t *testing.T) {
 		}
 		schemas[tool.Name] = schema
 	}
+	return schemas
+}
+
+// TestContractSchemasAndLocalRejection covers the rc.67 input-contract repairs:
+// the public schemas must require the fields rc.67 requires, and malformed
+// arguments must be rejected before any upstream request (D1/D2).
+func TestContractSchemasAndLocalRejection(t *testing.T) {
+	fake := fakeapi.New().Seed()
+	defer fake.Close()
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	s := startSession(t, bin, writeConfig(t, dir, fake.URL, "operator"), fake.AuthKey)
+
+	init := s.call("initialize", map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "contract-test", "version": "1"},
+	})
+	if init.Error != nil {
+		t.Fatalf("initialize error: %+v", init.Error)
+	}
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	schemas := toolSchemas(t, s)
 	create, ok := schemas["gptload_group_create"]
 	if !ok {
 		t.Fatal("group_create schema missing")
@@ -590,44 +622,21 @@ func TestContractSchemasAndLocalRejection(t *testing.T) {
 		t.Fatalf("route_matrix must require access_key_ids: %v", matrix["required"])
 	}
 
-	callTool := func(name string, arguments map[string]any) (bool, string) {
-		t.Helper()
-		resp := s.call("tools/call", map[string]any{"name": name, "arguments": arguments})
-		if resp.Error != nil {
-			// Schema validation failures are protocol errors, not tool results.
-			return true, resp.Error.Message
-		}
-		var result struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		}
-		if err := json.Unmarshal(resp.Result, &result); err != nil {
-			t.Fatalf("%s result: %v", name, err)
-		}
-		text := ""
-		if len(result.Content) > 0 {
-			text = result.Content[0].Text
-		}
-		return result.IsError, text
-	}
-
 	// Missing models must be rejected locally.
-	if failed, text := callTool("gptload_group_create", map[string]any{
+	if failed, text := s.toolCall("gptload_group_create", map[string]any{
 		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
 	}); !failed {
 		t.Fatalf("group_create without models was accepted: %s", text)
 	}
 	// alias_enabled is required on every entry.
-	if failed, text := callTool("gptload_group_create", map[string]any{
+	if failed, text := s.toolCall("gptload_group_create", map[string]any{
 		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
 		"models": []map[string]any{{"id": "gpt-x"}},
 	}); !failed {
 		t.Fatalf("group_create without alias_enabled was accepted: %s", text)
 	}
 	// alias_enabled=true without alias is a handler-level INVALID_PARAMETER.
-	failed, text := callTool("gptload_group_create", map[string]any{
+	failed, text := s.toolCall("gptload_group_create", map[string]any{
 		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
 		"models": []map[string]any{{"id": "gpt-x", "alias_enabled": true}},
 	})
@@ -638,7 +647,7 @@ func TestContractSchemasAndLocalRejection(t *testing.T) {
 		t.Fatalf("malformed group_create reached upstream %d times", n)
 	}
 	// A valid create still works through the real binary.
-	failed, text = callTool("gptload_group_create", map[string]any{
+	failed, text = s.toolCall("gptload_group_create", map[string]any{
 		"name": "contract", "channel_id": "openai", "connection_type": "api_key",
 		"models": []map[string]any{{"id": "gpt-x", "alias_enabled": false}},
 	})
@@ -648,9 +657,32 @@ func TestContractSchemasAndLocalRejection(t *testing.T) {
 	if n := fake.RequestCount("POST", "/api/groups"); n != 1 {
 		t.Fatalf("valid create expected one upstream call, got %d", n)
 	}
+	// An explicit null priority is normalized to "omitted" by the typed input;
+	// rc.67 would reject null, so the field must not be sent at all.
+	if failed, text := s.toolCall("gptload_group_create", map[string]any{
+		"name": "contract-null", "channel_id": "openai", "connection_type": "api_key",
+		"models":   []map[string]any{{"id": "gpt-x", "alias_enabled": false}},
+		"priority": nil,
+	}); failed {
+		t.Fatalf("group_create with a null priority was rejected: %s", text)
+	}
+	rec, ok := fake.LastRequest("POST", "/api/groups")
+	if !ok {
+		t.Fatal("no group create request recorded")
+	}
+	var createWire map[string]any
+	if err := json.Unmarshal(rec.Body, &createWire); err != nil {
+		t.Fatalf("create body: %v", err)
+	}
+	if _, present := createWire["priority"]; present {
+		t.Fatalf("null priority was forwarded instead of omitted: %s", rec.Body)
+	}
+	if n := fake.RequestCount("POST", "/api/groups"); n != 2 {
+		t.Fatalf("expected two creates after the null-priority call, got %d", n)
+	}
 
 	// route_inspect without a key must never reach upstream.
-	if failed, text := callTool("gptload_route_inspect", map[string]any{
+	if failed, text := s.toolCall("gptload_route_inspect", map[string]any{
 		"protocol": "openai-completions", "external_model": "gpt-x",
 	}); !failed {
 		t.Fatalf("route_inspect without access_key_id was accepted: %s", text)
@@ -658,7 +690,7 @@ func TestContractSchemasAndLocalRejection(t *testing.T) {
 	if n := fake.RequestCount("POST", "/api/route/inspect"); n != 0 {
 		t.Fatalf("route_inspect without a key reached upstream %d times", n)
 	}
-	if failed, text := callTool("gptload_route_inspect", map[string]any{
+	if failed, text := s.toolCall("gptload_route_inspect", map[string]any{
 		"protocol": "openai-completions", "external_model": "gpt-x", "access_key_id": 10,
 	}); failed {
 		t.Fatalf("valid route_inspect failed: %s", text)
@@ -668,3 +700,155 @@ func TestContractSchemasAndLocalRejection(t *testing.T) {
 var _ = fmt.Sprintf
 var _ = sync.Mutex{}
 var _ = config.Default
+
+// TestGroupModelsUpdateContract covers PUT /api/groups/:id/models as rc.67
+// enforces it (internal/control/group_write.go, group_models.go): models is a
+// required array, every entry needs a non-empty id and an explicit
+// alias_enabled, unknown entry fields are rejected, alias must be non-empty
+// when alias_enabled is true, and the document is normalized before it is sent.
+// Malformed documents must be refused locally with zero upstream calls.
+func TestGroupModelsUpdateContract(t *testing.T) {
+	fake := fakeapi.New().Seed()
+	defer fake.Close()
+	bin := buildBinary(t)
+	s := startSession(t, bin, writeConfig(t, t.TempDir(), fake.URL, "operator"), fake.AuthKey)
+
+	init := s.call("initialize", map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "models-update-test", "version": "1"},
+	})
+	if init.Error != nil {
+		t.Fatalf("initialize error: %+v", init.Error)
+	}
+	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	update, ok := toolSchemas(t, s)["gptload_group_models_update"]
+	if !ok {
+		t.Fatal("gptload_group_models_update schema missing")
+	}
+	if !update.required()["models"] {
+		t.Fatalf("group_models_update must require models: %v", update["required"])
+	}
+	models := update.properties()["models"]
+	items, ok := models["items"].(map[string]any)
+	if !ok {
+		t.Fatalf("group_models_update models has no item schema: %v", models)
+	}
+	modelItems := schemaObject(items)
+	for _, field := range []string{"id", "alias_enabled"} {
+		if !modelItems.required()[field] {
+			t.Fatalf("group_models_update entries must require %s: %v", field, modelItems["required"])
+		}
+	}
+	if description := models.description(); !strings.Contains(description, "alias_enabled") {
+		t.Fatalf("models description must state the alias_enabled requirement: %q", description)
+	}
+
+	malformed := []struct {
+		name string
+		args map[string]any
+	}{
+		{"missing models", map[string]any{"group_id": 1}},
+		{"null models", map[string]any{"group_id": 1, "models": nil}},
+		{"models not an array", map[string]any{"group_id": 1, "models": "gpt-x"}},
+		{"entry not an object", map[string]any{"group_id": 1, "models": []any{"gpt-x"}}},
+		{"entry without alias_enabled", map[string]any{"group_id": 1, "models": []map[string]any{{"id": "gpt-x"}}}},
+		{"entry with unknown field", map[string]any{"group_id": 1, "models": []map[string]any{{"id": "gpt-x", "alias_enabled": false, "alias_enable": true}}}},
+		{"entry with empty id", map[string]any{"group_id": 1, "models": []map[string]any{{"id": "  ", "alias_enabled": false}}}},
+		{"alias_enabled without alias", map[string]any{"group_id": 1, "models": []map[string]any{{"id": "gpt-x", "alias_enabled": true}}}},
+	}
+	for _, test := range malformed {
+		failed, text := s.toolCall("gptload_group_models_update", test.args)
+		if !failed {
+			t.Errorf("%s was accepted: %s", test.name, text)
+		}
+	}
+	if n := fake.RequestCount("PUT", "/api/groups/1/models"); n != 0 {
+		t.Fatalf("malformed models documents reached upstream %d times", n)
+	}
+
+	// A valid document is trimmed and the disabled alias is dropped before it is
+	// sent; exact duplicate (client_model,id) pairs are forwarded and collapsed
+	// by rc.67 itself, so the readback has two entries.
+	failed, text := s.toolCall("gptload_group_models_update", map[string]any{
+		"group_id": 1,
+		"models": []map[string]any{
+			{"id": " gpt-4.1 ", "alias_enabled": true, "alias": " fast "},
+			{"id": "gpt-4o", "alias_enabled": false, "alias": "ignored"},
+			{"id": "gpt-4.1", "alias_enabled": true, "alias": "fast"},
+		},
+	})
+	if failed {
+		t.Fatalf("valid group_models_update failed: %s", text)
+	}
+	if n := fake.RequestCount("PUT", "/api/groups/1/models"); n != 1 {
+		t.Fatalf("valid models update expected one upstream call, got %d", n)
+	}
+	rec, ok := fake.LastRequest("PUT", "/api/groups/1/models")
+	if !ok {
+		t.Fatal("no models update request recorded")
+	}
+	var sent struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body, &sent); err != nil {
+		t.Fatalf("models update body: %v", err)
+	}
+	sentJSON, err := json.Marshal(sent.Models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJSON := `[{"alias":"fast","alias_enabled":true,"id":"gpt-4.1"},{"alias_enabled":false,"id":"gpt-4o"},{"alias":"fast","alias_enabled":true,"id":"gpt-4.1"}]`
+	if string(sentJSON) != wantJSON {
+		t.Fatalf("forwarded models = %s, want %s", sentJSON, wantJSON)
+	}
+	// The readback is the rc.67 response shape with alias_enabled derived.
+	for _, want := range []string{`"total":2`, `"client_model":"fast"`, `"alias_enabled":false`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("readback is missing %s: %s", want, text)
+		}
+	}
+}
+
+// TestProtocolVersionNegotiation pins the MCP protocol versions this server
+// negotiates: the go-sdk echoes any supported legacy value and falls back to
+// 2025-11-25 for an unknown or newer request instead of failing the handshake.
+func TestProtocolVersionNegotiation(t *testing.T) {
+	bin := buildBinary(t)
+	cases := []struct {
+		request  string
+		expected string
+	}{
+		{"2024-11-05", "2024-11-05"},
+		{"2025-03-26", "2025-03-26"},
+		{"2025-06-18", "2025-06-18"},
+		{"2025-11-25", "2025-11-25"},
+		{"2099-01-01", "2025-11-25"},
+		{"not-a-version", "2025-11-25"},
+	}
+	for _, test := range cases {
+		t.Run(test.request, func(t *testing.T) {
+			fake := fakeapi.New().Seed()
+			defer fake.Close()
+			s := startSession(t, bin, writeConfig(t, t.TempDir(), fake.URL, "operator"), fake.AuthKey)
+			init := s.call("initialize", map[string]any{
+				"protocolVersion": test.request,
+				"capabilities":    map[string]any{},
+				"clientInfo":      map[string]any{"name": "protocol-test", "version": "1"},
+			})
+			if init.Error != nil {
+				t.Fatalf("initialize(%s) error: %+v", test.request, init.Error)
+			}
+			var result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if err := json.Unmarshal(init.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.ProtocolVersion != test.expected {
+				t.Fatalf("initialize(%s) negotiated %q, want %q", test.request, result.ProtocolVersion, test.expected)
+			}
+		})
+	}
+}
