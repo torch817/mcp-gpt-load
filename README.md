@@ -1,45 +1,64 @@
-# mcp-gpt-load
+# mcp-gpt-load — an MCP server for GPT-Load
 
-A standalone [Model Context Protocol](https://modelcontextprotocol.io) server for the
-GPT Load control API. One Go binary, stdio transport, typed tools, and an explicit
-model of what it does *not* know.
+**An unofficial [Model Context Protocol](https://modelcontextprotocol.io) server for a
+self-hosted [GPT-Load](https://github.com/tbphp/gpt-load) gateway.** It gives an MCP
+client typed access to groups, credentials, proxies, access keys, request logs, usage
+and cost — and lets an operator make changes either with direct, role-scoped tools or
+through multi-step plans approved on the host. The GPT-Load `AUTH_KEY` stays out of the
+model's context.
 
-* **Unofficial.** This project is not affiliated with, endorsed by or supported by the
-  GPT Load authors. It talks to GPT Load only through its public HTTP API.
-* **Pinned surface.** The route table is transcribed from GPT Load `v2.0.0-rc.67`
-  (commit `92571e687fd7ce31f5f3a7cdb667c26181bc2499`). An upstream version that is not
-  in the matrix blocks writes, probes and secret operations; reads stay available.
-* **No secrets in model context.** The `AUTH_KEY` is read from an environment variable
-  or a `0600` file. Reveal/download operations write to owner-only artifacts that only
-  the local CLI can open.
-* **No hidden side channels.** No shell, no database access, no service restarts, no
-  browser automation, no implicit background jobs. Every network call is a documented
-  GPT Load route and is labelled with its effect.
+English · [Русский](README.ru.md)
 
-## Status
+[![CI](https://github.com/torch817/mcp-gpt-load/actions/workflows/ci.yml/badge.svg)](https://github.com/torch817/mcp-gpt-load/actions/workflows/ci.yml)
+[![Go 1.25+](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![MCP protocol](https://img.shields.io/badge/MCP%20protocol-2024--11--05%20%E2%80%A6%202025--11--25-blue)](docs/compatibility.md)
+[![status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange)](#safety-model)
 
-| Area | State |
-|---|---|
-| Transport | stdio (newline-delimited JSON-RPC; MCP `2024-11-05` … `2025-11-25` negotiated, newest served `2025-11-25`) |
-| Verified upstream | GPT Load `2.0.0-rc.67` |
-| Tools | 115 typed tools over 93 control routes + the process health route |
-| Tests | unit + integration against a local fake API, `go test ./...`, `-race` clean |
-| License | MIT |
+> **Experimental (pre-1.0).** This is not production-ready software and it has not been
+> independently security-audited. The code published at this commit has known safety
+> defects: **a cancelled change plan can still be applied**, **a direct write whose
+> response is lost can be retried and create a duplicate**, and **outbound destination
+> validation is incomplete** (for example, some Azure OpenAI endpoint forms are not
+> covered, and public hostnames are not resolved before use). Start with
+> `policy.role: "observer"` against a test gateway. Do not give an autonomous agent an
+> `operator` or `admin` role, and do not enable `policy.allow_unapproved_apply`. Do
+> not assume any of these defects is fixed in the published commit.
 
-This is a working implementation, not a production certification. See
-[docs/compatibility.md](docs/compatibility.md) for the exact coverage and the
-honest gaps.
+> **Pinned to GPT-Load `v2.0.0-rc.67`.** Upstream has since published `v2.0.0-rc.68`.
+> Against any other version this server stays **read-only**: writes, probes and secret
+> operations fail with `UPSTREAM_VERSION_UNVERIFIED`; reads remain available. A re-audit
+> is pending.
 
-## Install
+## Who it is for
+
+- You run GPT-Load and want an agent to answer "which group is burning quota", "why is
+  this model not routable", or "what happened to this request" without opening the panel
+  for every question.
+- You want a bounded change (disable a group, rotate a key, fix a price) without handing
+  an agent an unrestricted admin API and a shared secret in the chat window — and you
+  want multi-step changes to wait for approval recorded on the host.
+- You are comparing MCP admin servers for gateways (LiteLLM, New API, …) and want to
+  know exactly what this one does and refuses to do.
+
+It is not a general-purpose gateway, not a GUI and not a shell: it speaks the GPT-Load
+HTTP API and nothing else.
+
+## Quickstart
+
+You need Go 1.25.4 (the version in `go.mod`) to build. The binary has no runtime
+dependencies. There are no published binary releases; build from source.
 
 ```bash
+git clone https://github.com/torch817/mcp-gpt-load.git
+cd mcp-gpt-load
 go build -trimpath -o dist/gpt-load-mcp ./cmd/gpt-load-mcp
 dist/gpt-load-mcp version
+# gpt-load-mcp 0.1.0 (verified GPT Load release 2.0.0-rc.67)
 ```
 
-Requires Go 1.25+ to build; the binary has no runtime dependencies.
-
-## Configure
+Write a minimal config. `policy.role` defaults to `observer`, so the first run cannot
+mutate the gateway. `state_dir` holds the plan journal and artifacts and may be relative:
 
 ```json
 {
@@ -47,145 +66,221 @@ Requires Go 1.25+ to build; the binary has no runtime dependencies.
     {
       "id": "prod",
       "base_url": "https://gpt-load.internal.example",
-      "auth_key_env": "GPTLOAD_AUTH_KEY",
-      "default": true
+      "auth_key_env": "GPTLOAD_AUTH_KEY"
     }
   ],
-  "policy": {
-    "role": "operator",
-    "allowed_probe_targets": ["127.0.0.1", "10.0.0.0/8"]
-  },
-  "limits": { "max_page_size": 100, "max_batch": 20 },
-  "state_dir": "/var/lib/gpt-load-mcp",
-  "artifacts": { "root": "/var/lib/gpt-load-mcp/artifacts", "ttl_hours": 24 }
+  "policy": { "role": "observer" },
+  "state_dir": "./state"
 }
 ```
 
-Rules the server enforces at startup:
+`GPTLOAD_AUTH_KEY` is the same `AUTH_KEY` your GPT-Load instance uses. Replace
+`base_url` with the address of your gateway. The key value lives only in that
+environment variable (or in a `0600` file named by `auth_key_file`), never in the config
+file.
 
-* exactly one of `auth_key_env` / `auth_key_file` per instance, and a key file must not
-  be group/world readable;
-* `http://` base URLs need `allow_insecure_http: true` (localhost development only);
-* no tool ever accepts a base URL or token from the model;
-* `policy.role` is `observer`, `operator`, `admin` or `secret-operator`.
+Check the wiring before adding the server to a client:
 
-Unknown config keys are rejected — a typo cannot silently disable a safety setting.
+```bash
+export GPTLOAD_AUTH_KEY='<your-gateway-auth-key>'
+dist/gpt-load-mcp doctor --config gpt-load-mcp.json
+```
 
-### MCP client entry (example)
+```text
+config.instances                   ok    1 configured
+policy.role                        ok    observer
+artifacts.root                     ok    owner-only directory present
+journal                            ok    ./state
+instance[prod].process             ok    GET /health answered
+instance[prod].auth                ok    principal=admin
+instance[prod].version             ok    2.0.0-rc.67
+instance[prod].telemetry           ok    no dropped/failed request-log writes reported
+verdict: ok (0 failed checks)
+```
+
+`doctor` exits non-zero when a check fails, so it is usable in a script. The block above
+is real output from the repository's local fake API fixture (`tests/manual`), not from a
+production gateway; paths, the configured instance name and the principal line will
+differ on your host.
+
+Add the server to your MCP client (path and config location are placeholders):
 
 ```json
 {
   "mcpServers": {
     "gpt-load": {
-      "command": "/opt/gpt-load-mcp/gpt-load-mcp",
-      "args": ["serve", "--config", "/etc/gpt-load-mcp/config.json"],
-      "env": { "GPTLOAD_AUTH_KEY": "…" }
+      "command": "/path/to/mcp-gpt-load/dist/gpt-load-mcp",
+      "args": ["serve", "--config", "/path/to/gpt-load-mcp.json"],
+      "env": { "GPTLOAD_AUTH_KEY": "<provided-by-your-secret-manager>" }
     }
   }
 }
 ```
 
-## Tools, roles and effects
+If your client inherits the process environment, omit `env` and export
+`GPTLOAD_AUTH_KEY` before starting the client. Do not commit a real key to a client
+config file. The client starts the server with `serve`; the command is also the default
+when no subcommand is given.
 
-Every tool returns the same envelope: `instance_id`, `operation`, `observed_at`,
-`upstream_version`, `provenance`, `effect`, `data`, optional `pagination`,
-`completeness`, `readback`, `artifact`, `warnings`. Business failures are MCP tool
-errors (`isError: true`) with a stable code such as `ROLE_DENIED`,
-`UPSTREAM_VERSION_UNVERIFIED`, `APPROVAL_REQUIRED`, `PRECONDITION_FAILED`.
+All commands: `serve` (default), `doctor`, `version`, `catalog`,
+`artifact list|get|delete`, `approve`, `plans`. Run `gpt-load-mcp help` for usage (the
+`--help` flag is not accepted).
 
-| Role | Can do |
-|---|---|
-| `observer` | reads (`GET`-class operations, route inspect, usage, logs without bodies) |
-| `operator` | + non-destructive mutations, external probes, change-set preview/apply when approved |
-| `admin` | + destructive mutations (group/credential/proxy/price deletion, settings, channel change) |
-| `secret-operator` | + reveal/download of credentials, access keys and proxies into artifacts |
+## Try these tasks
 
-These roles are enforced by this server only. GPT Load sees one shared `AUTH_KEY`
-and cannot attribute an action to an MCP actor; the MCP journal is the closest
-audit trail and it is not the GPT Load audit log.
+The server ships four MCP prompts, so you can start with a sentence instead of a tool
+name. Prompts are text guidance; they are not a policy or an approval mechanism.
 
-Effects are labelled per call:
+| Prompt | Say something like | Calls |
+|---|---|---|
+| `cost_review` | "Review the last 24 hours of spend: which group and model drive it, and where is usage data missing?" | `gptload_usage_summary`, then `gptload_usage_compare` against the preceding window |
+| `route_audit` | "Why is `gpt-4.1` not routable for access key 3 right now?" | `gptload_route_inspect`, `gptload_route_matrix` |
+| `investigate_failure` | "Investigate request `<id>`: log facts first, hypotheses second." | `gptload_request_diagnose` (with `gptload_logs_list` / `gptload_log_get` for raw records) |
+| `safe_change` | "Disable group 7 until tomorrow morning — preview it, then wait for my approval." | `gptload_change_preview` → local `approve` → `gptload_change_apply` → `gptload_operation_reconcile` |
 
-* `read` — no upstream state change;
-* `upstream_mutation` / `upstream_destructive` — writes, with readback where a read
-  route exists (readback is observation, not an atomic verification);
-* `external_probe` — may reach a provider and spend quota (credential test/refresh,
-  model discovery, price sync, proxy test);
-* `secret_export` — the payload never enters the model context.
+A read the agent can do on its own. This is a trimmed result of `gptload_groups_list`
+against the fake API fixture (synthetic data):
 
-Tool families: server/instance info and health, groups, channels, model discovery,
-client catalog and profiles, model prices, proxies, credentials and staged OAuth,
-access keys, global settings and redaction, request logs, usage analytics, artifacts,
-change sets, clone/migration/drift.
-
-`gpt-load-mcp catalog` prints the route→tool coverage table; the same table is in
-[docs/coverage.md](docs/coverage.md).
-
-## Examples
-
-Read a group and its credentials:
-
-```text
-gptload_groups_list {"page":1,"page_size":20}
-gptload_group_settings_get {"group_id":7}
-gptload_credentials_list {"group_id":7,"page_size":50}
+```json
+{
+  "instance_id": "prod",
+  "operation": "control.groups.list",
+  "effect": "read",
+  "upstream_version": "2.0.0-rc.67",
+  "data": { "items": [
+    { "id": 1, "name": "alpha", "channel_id": "openai", "credentials": 2, "enabled": true },
+    { "id": 2, "name": "beta", "channel_id": "anthropic", "credentials": 0, "enabled": true }
+  ] },
+  "completeness": { "partial": false, "records": 2 }
+}
 ```
 
-Explain a routing decision (current snapshot, not a simulator):
-
-```text
-gptload_route_inspect {"protocol":"openai-completions","external_model":"gpt-4.1","access_key_id":3}
-```
-
-Cost review with honest data quality:
-
-```text
-gptload_usage_summary {"from_ms":1733000000000,"to_ms":1733086400000}
-gptload_usage_compare {"from_ms":1733000000000,"to_ms":1733086400000}
-```
-
-Change with approval:
+A change set that must be approved:
 
 ```text
 gptload_change_preview {"summary":"disable noisy group","steps":[{"op":"group_settings_update","group_id":7,"enabled":false}]}
-# operator on the host: gpt-load-mcp approve <plan-id>
+# -> approval_state: pending-operator-approval, plan_id: <plan-id>
+
+# operator on the host that owns the journal:
+gpt-load-mcp approve <plan-id>
+
 gptload_change_apply {"plan_id":"<plan-id>"}
 gptload_operation_reconcile {"plan_id":"<plan-id>"}
 ```
 
-A boolean `confirmed=true` or a token repeated by the model is not approval. The
-approval is a local CLI action on the host that owns the journal, or an explicit
+A boolean `confirmed=true`, or a token repeated by the model, is not approval. Approval
+is a local CLI action on the host that owns the journal, or an explicit
 `policy.allow_unapproved_apply` delegation for headless automation.
 
-## Secrets and artifacts
+## What it covers
 
-* `AUTH_KEY` never appears in tool output, logs or errors.
-* Never returned to the model: credential values (reveal/download/download-all),
-  proxy URLs with credentials, access key secrets (create/rotate/reveal), OAuth
-  callback URLs and stage material.
-* Those go to `artifacts.root` as `0600` files in a `0700` directory, with TTL, size
-  limits, checksums and no symlink following. Read them locally:
+115 typed tools over the 93 control route entries of the pinned release, plus the
+process health route: server and instance info, groups, channels, model discovery,
+client catalog and profiles, model prices, proxies, credentials and staged OAuth,
+access keys, global settings and redaction, request logs, usage analytics, artifacts,
+change sets, and clone/migration/drift checks.
 
-```bash
-gpt-load-mcp artifact list --config config.json
-gpt-load-mcp artifact get <artifact-id> --config config.json
-```
+**Two result shapes, not one.** 84 of the 115 tools return the standard envelope:
+`instance_id`, `operation`, `observed_at`, `provenance`, `effect`, `upstream_version`,
+`data`, plus pagination, completeness, readback and warning fields when they apply. The
+other 31 tools return task-specific results (28 distinct schemas): change sets, health
+and diagnosis, usage reports, introspection, routing, artifacts and the local journal,
+and configuration diff/export/preview. Those are the families where a single `data`
+field would lose the answer — a change preview returns `plan_id`, `approval_state`,
+`steps` and `reversible`; a diagnosis returns `facts` and `hypotheses`. A client must not
+assume one envelope for every tool.
 
-* Artifact contents are **not** exposed through MCP resources or tools.
-* Secret artifact existence is metadata; treat the artifact root as a secret store.
+Handler-level business failures are MCP tool errors (`isError: true`) with a stable code
+such as `ROLE_DENIED`, `UPSTREAM_VERSION_UNVERIFIED`, `APPROVAL_REQUIRED` or
+`PRECONDITION_FAILED`. Argument-schema violations are rejected before the handler and
+come back as plain-text `isError` results without a stable code, so do not parse them
+for control flow.
 
-## What this server does not do
+Roles are enforced by this server, not by GPT-Load (which sees one shared `AUTH_KEY` and
+cannot attribute an action to an MCP actor):
 
-* No channel create/delete (rc.67 exposes only `GET /api/channels`).
-* No generic task API, no database restore, no cross-resource transaction, no atomic
-  rollback.
-* No future-route simulation: `route/inspect` explains the current snapshot only.
-* No full leaderboard or latency percentiles: `/api/usage` returns top-5 plus an
-  `Other` aggregate and does not expose raw latency distributions.
-* No remote human-approval channel; approval is local (or explicitly delegated).
-* No automatic config import: rc.67 has no whole-configuration import route, so the
-  import tool is a diff/preview with typed per-change plans.
-* No systemd/Docker management, no update installation, no shell.
+| Role | Can do |
+|---|---|
+| `observer` | reads (`GET`-class operations, route inspect, usage, logs without bodies), plus local plan preview/cancel — plans write to the bounded local store, not upstream |
+| `operator` | + non-destructive mutations, external probes, change-set preview/apply when approved |
+| `admin` | + destructive mutations (group/credential/proxy/price deletion, settings, channel change) |
+| `secret-operator` | + reveal/download of credentials, access keys and proxies into artifacts |
+
+Effects are labelled per call: `read`, `local` (plan and artifact bookkeeping, no
+upstream call), `upstream_mutation`, `upstream_destructive`, `external_probe` (may spend
+provider quota), and `secret_export` (the payload never enters model context).
+
+## Safety model
+
+- **No secret in model context.** `AUTH_KEY` does not appear in tool output, logs or
+  errors. Credential values, proxy URLs with credentials, access-key secrets and OAuth
+  material are written to `0600` files in a `0700` directory with TTL, size limits and
+  checksums; tools return metadata and masks. The payload is read only through the local
+  `artifact get` command. The artifact files are owner-readable on the host and are not
+  encrypted at rest.
+- **No hidden side channels.** No shell, no database access, no service restarts, no
+  browser automation, no implicit background jobs. Every network call is a documented
+  GPT-Load route and is labelled with its effect.
+- **Multi-step changes are plans.** `change_preview` records expected-before fingerprints
+  and returns a `plan_id`; `change_apply` refuses without an approval recorded on this
+  host (`APPROVAL_REQUIRED`) unless `policy.allow_unapproved_apply` is set, refuses when
+  the target changed (`PRECONDITION_FAILED`), and writes a journal entry before each
+  step. Reconcile treats only a `NOT_FOUND` readback as proof of absence.
+- **Direct writes are role-gated, not plan-gated.** Single-call mutation tools
+  (create/update/delete a group, credential, proxy, access key or price) execute
+  immediately at the configured role with no approval step, and those calls are **not**
+  written to the MCP journal. The journal covers plan approval, plan steps and
+  reconciles only. If you need a recorded approval for every change, use change sets
+  instead of direct mutations.
+- **Config parsing fails closed.** Unknown config keys are rejected, a typo cannot
+  silently disable a safety setting, and an unknown upstream version blocks writes
+  rather than guessing. This does not make the published build safe overall — see the
+  known defects below.
+
+**Known defects in this published commit.**
+
+- `change_cancel` marks a plan cancelled, but `change_apply` does not re-check the
+  terminal state here. A cancelled plan can still be applied after an approval.
+- A direct mutation whose response is lost reports a retryable error without exposing a
+  stable idempotency key. Retrying it can create a duplicate write.
+- Outbound destination validation is incomplete. It does not resolve public hostnames
+  before use, and not every Azure OpenAI endpoint form is covered.
+
+These are defects in the code published at this commit. Do not treat cancellation, the
+journal or the destination check as a complete safety control in this build.
+
+## Compatibility and status
+
+| Upstream release | Status | Behaviour |
+|---|---|---|
+| `v2.0.0-rc.67` (with or without the `v` prefix; build metadata after `+` is accepted) | `supported` | full surface, according to the configured role |
+| anything else, including `v2.0.0-rc.68` (current upstream latest) | `unknown` | reads only; writes, probes and secret operations return `UPSTREAM_VERSION_UNVERIFIED` |
+
+The route table, DTO shapes and idempotency rules are pinned per release; a new upstream
+release requires a re-audit and a new adapter entry. There is no "assume latest" mode and
+no silent route probing. Exact coverage, internal-only routes and the honest gaps are in
+[docs/compatibility.md](docs/compatibility.md).
+
+This is a working implementation, not a production certification. CI runs `gofmt`,
+`go vet`, `go test ./...`, `go test -race ./...`, a build, a catalog check and a
+gitleaks history scan on pushes to `main` and on pull requests. The tests drive the
+server against the repository's local fake API, and a stdio test drives the built binary
+the way a client would. Green CI means those checks pass; it is not client certification
+and says nothing about a real GPT-Load deployment. **No third-party MCP client has been
+certified** — the protocol-level test speaks raw JSON-RPC, and the server is built on an
+official MCP SDK; the server negotiates MCP `2024-11-05` … `2025-11-25` over stdio.
+
+## What it does not do
+
+- No channel create/delete (the pinned release exposes only `GET /api/channels`).
+- No generic task API, database restore, cross-resource transaction or atomic rollback.
+- No future-route simulation: `route/inspect` explains the current snapshot only.
+- No full leaderboard or latency percentiles: `/api/usage` returns top-5 plus an `Other`
+  aggregate.
+- No remote human-approval channel; plan approval is local (or explicitly delegated),
+  and it covers change sets only — direct mutation tools have no approval step.
+- No whole-config import (the pinned release has no such route), no systemd/Docker
+  management, no shell.
 
 ## Development
 
@@ -197,28 +292,21 @@ make build
 make catalog     # regenerate docs/coverage.md
 ```
 
-The test suite uses `internal/fakeapi`, a local stand-in for the GPT Load control API
-that implements the rc.67 envelope, strict query allowlists, the seven
-Idempotency-Key routes and failure injection (including timeout-after-commit). No test
-contacts a real GPT Load instance or a real provider.
+The test suite uses `internal/fakeapi`, a local stand-in for the GPT-Load control API
+that implements the rc.67 envelope, strict query allowlists, the seven Idempotency-Key
+routes and failure injection (including timeout-after-commit). No test contacts a real
+GPT-Load instance or a real provider.
 
-## Compatibility policy
+## Docs, help, security, license
 
-The route table, DTO shapes and idempotency rules are pinned per release. A new
-upstream release requires a re-audit and a new adapter entry; until then the server
-reports `unknown` and refuses writes. See [docs/compatibility.md](docs/compatibility.md).
+- Coverage table: [docs/coverage.md](docs/coverage.md) · architecture:
+  [docs/architecture.md](docs/architecture.md)
+- Security model and residual risks: [docs/security.md](docs/security.md) · private
+  vulnerability reporting: [SECURITY.md](SECURITY.md)
+- Questions and bugs: [issues](https://github.com/torch817/mcp-gpt-load/issues)
+- MIT — [LICENSE](LICENSE); third-party notices in
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/](LICENSES/)
 
-## Security
-
-Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). The
-residual risks (shared AUTH_KEY attribution, last-write-wins settings, DNS rebinding
-in destination checks, model-visible log text) are listed in
-[docs/security.md](docs/security.md) rather than hidden.
-
-## License
-
-MIT — see [LICENSE](LICENSE). Compiled binaries include third-party Go modules under
-their own licenses; the verified notices and full license texts are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/](LICENSES/).
-
-Русская версия: [README.ru.md](README.ru.md).
+**Unofficial.** Not affiliated with, endorsed by or supported by the GPT-Load authors.
+It talks to GPT-Load only through its public HTTP API and contains no GPT-Load source
+code.
