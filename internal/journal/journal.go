@@ -1,11 +1,28 @@
 // Package journal is the small durable record this server keeps about its own
 // mutation attempts. Plans store the typed step definition (ids, target fields
-// and the operation body minus secret input); the journal stores only ids,
-// statuses, hashes and stable error codes. Secrets never enter either.
+// and the operation body); the journal stores only ids, statuses, hashes and
+// stable error codes.
+//
+// Stored data is bounded and the bounds are enforced, not documented only:
+//
+//   - plans expire (Plan.ExpiresAt); an expired plan file is deleted once the
+//     journal proves no step of it is still in flight or unresolved, and once
+//     the evidence retention window has passed;
+//   - the number of plan files and the size of one plan are capped; admission
+//     fails closed instead of evicting evidence;
+//   - the journal file is compacted when it reaches its byte cap, keeping every
+//     entry of a plan that is still in flight plus the newest entry of each
+//     (plan, step) pair and recent history; if protected evidence alone exceeds
+//     the cap, appends fail loudly instead of dropping it.
+//
+// Persisted bodies are checked for the two credential shapes this project knows
+// how to recognise (URL userinfo and a short list of credential key names). That
+// is a narrow fail-closed check, not a general secret classifier.
 package journal
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,7 +30,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -44,32 +62,139 @@ type Entry struct {
 	Actor      string    `json:"actor"`
 }
 
+// Bounds. They are the safe defaults; config and Options override them.
+const (
+	// DefaultMaxPlans is the number of stored plan files admitted at once.
+	DefaultMaxPlans = 128
+	// DefaultMaxPlanBytes is the size of one plan file.
+	DefaultMaxPlanBytes = 256 << 10
+	// DefaultMaxJournalBytes is the size of the append-only journal file.
+	DefaultMaxJournalBytes = 8 << 20
+	// DefaultEvidenceRetention is how long a settled plan and its journal
+	// history are kept after the plan expiry before deletion.
+	DefaultEvidenceRetention = 7 * 24 * time.Hour
+)
+
+var (
+	// ErrCorrupt means stored state could not be parsed. Callers must surface
+	// it; the package never skips a broken record silently.
+	ErrCorrupt = errors.New("journal state is corrupt")
+	// ErrJournalFull means the journal cannot accept another entry without
+	// discarding evidence that is still needed.
+	ErrJournalFull = errors.New("journal is at its configured size bound")
+)
+
+type Options struct {
+	Dir               string
+	MaxPlans          int
+	MaxPlanBytes      int64
+	MaxJournalBytes   int64
+	EvidenceRetention time.Duration
+	// Now is injectable for deterministic retention tests; nil means time.Now.
+	Now func() time.Time
+}
+
 type Journal struct {
-	dir  string
-	mu   sync.Mutex
-	path string
-	now  func() time.Time
+	dir             string
+	mu              sync.Mutex
+	path            string
+	now             func() time.Time
+	maxPlans        int
+	maxPlanBytes    int64
+	maxJournalBytes int64
+	retention       time.Duration
 }
 
 func Open(dir string) (*Journal, error) {
-	if dir == "" {
+	return OpenWithOptions(Options{Dir: dir})
+}
+
+func OpenWithOptions(opts Options) (*Journal, error) {
+	if opts.Dir == "" {
 		return nil, errors.New("journal directory is required")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(opts.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Journal{dir: dir, path: filepath.Join(dir, "journal.jsonl"), now: time.Now}, nil
+	j := &Journal{
+		dir:             opts.Dir,
+		path:            filepath.Join(opts.Dir, "journal.jsonl"),
+		now:             opts.Now,
+		maxPlans:        opts.MaxPlans,
+		maxPlanBytes:    opts.MaxPlanBytes,
+		maxJournalBytes: opts.MaxJournalBytes,
+		retention:       opts.EvidenceRetention,
+	}
+	if j.now == nil {
+		j.now = time.Now
+	}
+	if j.maxPlans <= 0 {
+		j.maxPlans = DefaultMaxPlans
+	}
+	if j.maxPlanBytes <= 0 {
+		j.maxPlanBytes = DefaultMaxPlanBytes
+	}
+	if j.maxJournalBytes <= 0 {
+		j.maxJournalBytes = DefaultMaxJournalBytes
+	}
+	if j.retention <= 0 {
+		j.retention = DefaultEvidenceRetention
+	}
+	j.cleanStaleTemps()
+	return j, nil
+}
+
+// cleanStaleTemps removes journal rewrite leftovers from a crashed compaction.
+// It never touches a temp file younger than an hour, so a concurrent writer in
+// another process is safe.
+func (j *Journal) cleanStaleTemps() {
+	entries, err := os.ReadDir(j.dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, ".journal-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || j.now().Sub(info.ModTime()) < time.Hour {
+			continue
+		}
+		_ = os.Remove(filepath.Join(j.dir, name))
+	}
 }
 
 func (j *Journal) Dir() string { return j.dir }
 
+// Limits reports the effective bounds for tool output.
+func (j *Journal) Limits() map[string]int64 {
+	return map[string]int64{
+		"max_plans":              int64(j.maxPlans),
+		"max_plan_bytes":         j.maxPlanBytes,
+		"max_journal_bytes":      j.maxJournalBytes,
+		"evidence_retention_sec": int64(j.retention / time.Second),
+	}
+}
+
 // Append writes one line atomically under a write lock.
 func (j *Journal) Append(e Entry) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.appendEntryLocked(e); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (j *Journal) appendEntryLocked(e Entry) error {
 	if e.At.IsZero() {
 		e.At = j.now().UTC()
+	} else {
+		e.At = e.At.UTC()
 	}
 	if e.Actor == "" {
 		e.Actor = "operator-local"
@@ -78,24 +203,40 @@ func (j *Journal) Append(e Entry) error {
 	if err != nil {
 		return err
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	f, err := os.OpenFile(j.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
+	line = append(line, '\n')
+	if int64(len(line)) > j.maxJournalBytes {
+		return fmt.Errorf("%w: one entry needs %d bytes, limit %d", ErrJournalFull, len(line), j.maxJournalBytes)
+	}
+	if err := j.ensureRoomLocked(len(line)); err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		return err
-	}
-	return f.Sync()
+	return j.writeJournalLocked(line)
 }
 
 // Entries returns journal entries, oldest first, optionally filtered by plan.
+// A malformed record is an error, not a skipped line.
 func (j *Journal) Entries(planID string, limit int) ([]Entry, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	f, err := os.Open(j.path)
+	all, err := j.readEntriesLocked()
+	if err != nil {
+		return nil, err
+	}
+	var out []Entry
+	for _, e := range all {
+		if planID != "" && e.PlanID != planID {
+			continue
+		}
+		out = append(out, e)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func (j *Journal) readEntriesLocked() ([]Entry, error) {
+	f, err := openNoFollow(j.path, os.O_RDONLY, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -106,57 +247,175 @@ func (j *Journal) Entries(planID string, limit int) ([]Entry, error) {
 	var out []Entry
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	lineNo := 0
 	for sc.Scan() {
-		var e Entry
-		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+		lineNo++
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		if planID != "" && e.PlanID != planID {
-			continue
+		var e Entry
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&e); err != nil || (e.Operation == "" && e.PlanID == "") {
+			return nil, fmt.Errorf("%w: line %d of %s is not a journal entry", ErrCorrupt, lineNo, j.path)
 		}
 		out = append(out, e)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
 	return out, nil
 }
 
-// Plan is a stored, previewed change set. It contains exact ids and operation
-// names, never secrets.
-type Plan struct {
-	ID        string     `json:"id"`
-	Instance  string     `json:"instance"`
-	CreatedAt time.Time  `json:"created_at"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	Steps     []PlanStep `json:"steps"`
-	Summary   string     `json:"summary"`
-	// Reversible is false when any step cannot be undone by this server.
-	Reversible bool   `json:"reversible"`
-	Risk       string `json:"risk"`
-	// Approval is filled by the local CLI, not by the model.
-	Approval *Approval `json:"approval,omitempty"`
+func (j *Journal) writeJournalLocked(line []byte) error {
+	f, err := openNoFollow(j.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(line); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
-type PlanStep struct {
-	Index          int             `json:"index"`
-	Op             string          `json:"op"`
-	Operation      string          `json:"operation"` // upstream operation id, when applicable
-	Instance       string          `json:"instance,omitempty"`
-	Target         string          `json:"target,omitempty"`
-	Body           json.RawMessage `json:"body,omitempty"`
-	IdemKey        string          `json:"idempotency_key,omitempty"`
-	Irreversible   bool            `json:"irreversible,omitempty"`
-	ExpectedBefore string          `json:"expected_before_fingerprint,omitempty"`
+// ensureRoomLocked compacts when the journal is at its cap and fails closed
+// when the protected evidence alone does not fit.
+func (j *Journal) ensureRoomLocked(n int) error {
+	st, err := os.Lstat(j.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return fmt.Errorf("%w: journal path is not a regular file", ErrCorrupt)
+	}
+	if st.Size()+int64(n) <= j.maxJournalBytes {
+		return nil
+	}
+	if err := j.compactLocked(); err != nil {
+		return err
+	}
+	st, err = os.Lstat(j.path)
+	if err != nil {
+		return err
+	}
+	if st.Size()+int64(n) > j.maxJournalBytes {
+		return fmt.Errorf("%w: %d of %d bytes used, %d more needed; compacting keeps in-flight evidence, so raise journal.max_journal_bytes or reconcile the open plans", ErrJournalFull, st.Size(), j.maxJournalBytes, n)
+	}
+	return nil
 }
 
-type Approval struct {
-	At     time.Time `json:"at"`
-	Actor  string    `json:"actor"`
-	Method string    `json:"method"` // local-cli
+// compactLocked rewrites the journal, dropping history that is no longer
+// needed. Retention is deterministic:
+//
+//   - every entry of a plan that is still in flight (running/unknown entry or an
+//     apply claim on disk) is kept, in order;
+//   - for a plan whose file still exists, the newest entry per (plan, step) is
+//     kept so a terminal status is never lost;
+//   - orphan history (no plan file) is kept only inside the evidence retention
+//     window.
+func (j *Journal) compactLocked() error {
+	entries, err := j.readEntriesLocked()
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("%w: journal is empty but at its byte cap", ErrJournalFull)
+	}
+	files, err := j.planFilesLocked()
+	if err != nil {
+		return err
+	}
+	claims, err := j.applyClaimsLocked()
+	if err != nil {
+		return err
+	}
+	open := openPlans(entries, claims)
+	cutoff := j.now().UTC().Add(-j.retention)
+	keep := make([]Entry, 0, len(entries))
+	seen := map[string]bool{}
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		key := e.PlanID + "\x00" + strconv.Itoa(e.StepIndex)
+		switch {
+		case open[e.PlanID]:
+			keep = append(keep, e)
+		case files[e.PlanID]:
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			keep = append(keep, e)
+		case !e.At.Before(cutoff):
+			keep = append(keep, e)
+		}
+	}
+	for i, k := 0, len(keep)-1; i < k; i, k = i+1, k-1 {
+		keep[i], keep[k] = keep[k], keep[i]
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, e := range keep {
+		if err := enc.Encode(e); err != nil {
+			return err
+		}
+	}
+	before := 0
+	if st, err := os.Stat(j.path); err == nil {
+		before = int(st.Size())
+	}
+	if err := j.replaceJournalLocked(buf.Bytes()); err != nil {
+		return err
+	}
+	if buf.Len() >= before && before > int(j.maxJournalBytes)/2 {
+		return fmt.Errorf("%w: compaction freed nothing (%d -> %d bytes); in-flight evidence is all that is left", ErrJournalFull, before, buf.Len())
+	}
+	return nil
+}
+
+func (j *Journal) replaceJournalLocked(raw []byte) error {
+	dir := filepath.Dir(j.path)
+	f, err := os.CreateTemp(dir, ".journal-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, j.path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func NewID() string {
@@ -165,81 +424,4 @@ func NewID() string {
 		panic("crypto/rand unavailable")
 	}
 	return hex.EncodeToString(b[:])
-}
-
-func (j *Journal) plansDir() string { return filepath.Join(j.dir, "plans") }
-
-// SavePlan persists a plan atomically.
-func (j *Journal) SavePlan(p Plan) error {
-	if p.ID == "" {
-		return errors.New("plan id required")
-	}
-	dir := j.plansDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := filepath.Join(dir, "."+p.ID+".tmp")
-	final := filepath.Join(dir, p.ID+".json")
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, final)
-}
-
-func (j *Journal) LoadPlan(id string) (Plan, error) {
-	if !validPlanID(id) {
-		return Plan{}, errors.New("invalid plan id")
-	}
-	raw, err := os.ReadFile(filepath.Join(j.plansDir(), id+".json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return Plan{}, ErrPlanNotFound
-		}
-		return Plan{}, err
-	}
-	var p Plan
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return Plan{}, fmt.Errorf("plan %s is corrupt", id)
-	}
-	return p, nil
-}
-
-var ErrPlanNotFound = errors.New("plan not found")
-
-func (j *Journal) ListPlans(limit int) ([]Plan, error) {
-	entries, err := os.ReadDir(j.plansDir())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var out []Plan
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
-		p, err := j.LoadPlan(e.Name()[:len(e.Name())-5])
-		if err != nil {
-			continue
-		}
-		out = append(out, p)
-	}
-	sort.Slice(out, func(i, k int) bool { return out[i].CreatedAt.After(out[k].CreatedAt) })
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
-}
-
-func validPlanID(id string) bool {
-	if len(id) != 16 {
-		return false
-	}
-	_, err := hex.DecodeString(id)
-	return err == nil
 }

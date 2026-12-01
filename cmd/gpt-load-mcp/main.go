@@ -141,7 +141,13 @@ func build(configPath string) (*runtime, error) {
 		rt.artifacts = store
 	}
 	if cfg.StateDir != "" {
-		j, err := journal.Open(cfg.StateDir)
+		j, err := journal.OpenWithOptions(journal.Options{
+			Dir:               cfg.StateDir,
+			MaxPlans:          cfg.Journal.MaxPlans,
+			MaxPlanBytes:      cfg.Journal.MaxPlanBytes,
+			MaxJournalBytes:   cfg.Journal.MaxJournalBytes,
+			EvidenceRetention: timeHours(cfg.Journal.EvidenceRetentionHours),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("journal: %w", err)
 		}
@@ -362,9 +368,6 @@ func plansCommand(args []string) error {
 		return errors.New("plans: no journal configured")
 	}
 	plans, err := rt.journal.ListPlans(100)
-	if err != nil {
-		return err
-	}
 	sort.Slice(plans, func(i, j int) bool { return plans[i].CreatedAt.After(plans[j].CreatedAt) })
 	for _, p := range plans {
 		approval := "pending"
@@ -372,6 +375,11 @@ func plansCommand(args []string) error {
 			approval = "approved"
 		}
 		fmt.Printf("%s\t%s\t%d steps\treversible=%t\t%s\t%s\n", p.ID, p.Instance, len(p.Steps), p.Reversible, approval, p.Summary)
+	}
+	if err != nil {
+		// Refused files (corrupt or legacy credential-bearing) are reported
+		// after the readable plans, never silently skipped.
+		return err
 	}
 	return nil
 }

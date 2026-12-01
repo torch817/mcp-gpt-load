@@ -77,11 +77,22 @@ type ArtifactConfig struct {
 	MaxBytes int64  `json:"max_bytes,omitempty"`
 }
 
+// JournalConfig bounds the server's own state: plan files and the append-only
+// journal. Admission fails closed when the bounds are reached; nothing is
+// evicted while a plan is still in flight or unresolved.
+type JournalConfig struct {
+	MaxPlans               int   `json:"max_plans,omitempty"`
+	MaxPlanBytes           int64 `json:"max_plan_bytes,omitempty"`
+	MaxJournalBytes        int64 `json:"max_journal_bytes,omitempty"`
+	EvidenceRetentionHours int   `json:"evidence_retention_hours,omitempty"`
+}
+
 type Config struct {
 	Instances []InstanceConfig `json:"instances"`
 	Policy    PolicyConfig     `json:"policy"`
 	Limits    LimitsConfig     `json:"limits"`
 	Artifacts ArtifactConfig   `json:"artifacts"`
+	Journal   JournalConfig    `json:"journal,omitempty"`
 	StateDir  string           `json:"state_dir,omitempty"`
 	// ServerName is used in the MCP implementation info.
 	ServerName string `json:"server_name,omitempty"`
@@ -102,7 +113,13 @@ func Default() Config {
 			MaxProbePerCall:  10,
 			MaxDurationMS:    120000,
 		},
-		Artifacts:  ArtifactConfig{TTLHours: 24, MaxBytes: 16 << 20},
+		Artifacts: ArtifactConfig{TTLHours: 24, MaxBytes: 16 << 20},
+		Journal: JournalConfig{
+			MaxPlans:               128,
+			MaxPlanBytes:           256 << 10,
+			MaxJournalBytes:        8 << 20,
+			EvidenceRetentionHours: 7 * 24,
+		},
 		ServerName: "gpt-load-mcp",
 	}
 }
@@ -223,6 +240,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Artifacts.Root == "" && c.StateDir != "" {
 		c.Artifacts.Root = filepath.Join(c.StateDir, "artifacts")
+	}
+	if c.Journal.MaxPlans <= 0 {
+		c.Journal.MaxPlans = 128
+	}
+	if c.Journal.MaxPlanBytes <= 0 {
+		c.Journal.MaxPlanBytes = 256 << 10
+	}
+	if c.Journal.MaxJournalBytes <= 0 {
+		c.Journal.MaxJournalBytes = 8 << 20
+	}
+	if c.Journal.EvidenceRetentionHours <= 0 {
+		c.Journal.EvidenceRetentionHours = 7 * 24
 	}
 	if c.ServerName == "" {
 		c.ServerName = "gpt-load-mcp"

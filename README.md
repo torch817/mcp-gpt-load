@@ -57,7 +57,8 @@ Requires Go 1.25+ to build; the binary has no runtime dependencies.
   },
   "limits": { "max_page_size": 100, "max_batch": 20 },
   "state_dir": "/var/lib/gpt-load-mcp",
-  "artifacts": { "root": "/var/lib/gpt-load-mcp/artifacts", "ttl_hours": 24 }
+  "artifacts": { "root": "/var/lib/gpt-load-mcp/artifacts", "ttl_hours": 24 },
+  "journal": { "max_plans": 128, "max_plan_bytes": 262144, "max_journal_bytes": 8388608, "evidence_retention_hours": 168 }
 }
 ```
 
@@ -70,6 +71,12 @@ Rules the server enforces at startup:
 * `policy.role` is `observer`, `operator`, `admin` or `secret-operator`.
 
 Unknown config keys are rejected — a typo cannot silently disable a safety setting.
+
+`journal` bounds the server's own state: at most `max_plans` plan files of at most
+`max_plan_bytes` each, an append-only journal of at most `max_journal_bytes`, and
+`evidence_retention_hours` after a plan's expiry before a settled plan file is
+deleted. Admission fails closed at the cap; a plan that is still in flight or has an
+unknown step is never evicted. The defaults are the values shown above.
 
 ### MCP client entry (example)
 

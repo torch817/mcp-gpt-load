@@ -56,7 +56,8 @@ dist/gpt-load-mcp version
   },
   "limits": { "max_page_size": 100, "max_batch": 20 },
   "state_dir": "/var/lib/gpt-load-mcp",
-  "artifacts": { "root": "/var/lib/gpt-load-mcp/artifacts", "ttl_hours": 24 }
+  "artifacts": { "root": "/var/lib/gpt-load-mcp/artifacts", "ttl_hours": 24 },
+  "journal": { "max_plans": 128, "max_plan_bytes": 262144, "max_journal_bytes": 8388608, "evidence_retention_hours": 168 }
 }
 ```
 
@@ -69,6 +70,13 @@ dist/gpt-load-mcp version
 * `policy.role`: `observer`, `operator`, `admin`, `secret-operator`.
 
 Неизвестные ключи конфигурации отвергаются: опечатка не может тихо отключить защиту.
+
+Секция `journal` ограничивает собственное состояние сервера: не более `max_plans`
+файлов планов, каждый не больше `max_plan_bytes`, журнал не больше
+`max_journal_bytes`, и `evidence_retention_hours` после истечения плана до удаления
+завершённого файла плана. При достижении лимита приём закрывается (fail closed);
+план, который ещё выполняется или имеет шаг с неизвестным исходом, не вытесняется.
+Значения выше — значения по умолчанию.
 
 ### Подключение MCP-клиента
 

@@ -23,6 +23,18 @@ func TestDefaults(t *testing.T) {
 	if c.Limits.MaxPageSize != 100 || c.Limits.MaxBatch == 0 {
 		t.Fatalf("limits not defaulted: %+v", c.Limits)
 	}
+	if c.Journal.MaxPlans <= 0 || c.Journal.MaxPlanBytes <= 0 ||
+		c.Journal.MaxJournalBytes <= 0 || c.Journal.EvidenceRetentionHours <= 0 {
+		t.Fatalf("journal bounds not defaulted: %+v", c.Journal)
+	}
+	// A config file that omits the journal section must keep the defaults.
+	partial := Config{}
+	if err := partial.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if partial.Journal.MaxPlans != c.Journal.MaxPlans {
+		t.Fatalf("omitted journal section changed the default: %+v", partial.Journal)
+	}
 }
 
 func TestRejectsPlainHTTPWithoutOptIn(t *testing.T) {

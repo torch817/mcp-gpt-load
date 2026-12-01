@@ -120,14 +120,7 @@ func (a *API) capabilities(ctx context.Context, in InstanceIn) (CapabilitiesOut,
 		Role:         string(a.Policy.Role()),
 		Capabilities: caps,
 		Instances:    a.instanceReports(ctx),
-		Limits: map[string]int64{
-			"max_page_size":      int64(a.Config.Limits.MaxPageSize),
-			"max_batch":          int64(a.Config.Limits.MaxBatch),
-			"max_rows":           int64(a.Config.Limits.MaxRows),
-			"max_response_bytes": int64(a.Config.Limits.MaxResponseBytes),
-			"max_duration_ms":    int64(a.Config.Limits.MaxDurationMS),
-			"request_timeout_ms": int64(a.Config.Limits.RequestTimeoutMS),
-		},
+		Limits:       a.effectiveLimits(),
 		ApprovalMode: approval,
 		ToolFamilies: byEffect,
 		Unsupported: []string{
@@ -137,6 +130,32 @@ func (a *API) capabilities(ctx context.Context, in InstanceIn) (CapabilitiesOut,
 			"secret artifacts through MCP resources/read (CLI only)",
 		},
 	}, nil
+}
+
+// effectiveLimits is the configured request bounds plus the journal bounds the
+// server enforces on its own state.
+func (a *API) effectiveLimits() map[string]int64 {
+	out := map[string]int64{
+		"max_page_size":      int64(a.Config.Limits.MaxPageSize),
+		"max_batch":          int64(a.Config.Limits.MaxBatch),
+		"max_rows":           int64(a.Config.Limits.MaxRows),
+		"max_response_bytes": int64(a.Config.Limits.MaxResponseBytes),
+		"max_duration_ms":    int64(a.Config.Limits.MaxDurationMS),
+		"request_timeout_ms": int64(a.Config.Limits.RequestTimeoutMS),
+	}
+	if a.Journal != nil {
+		for k, v := range a.Journal.Limits() {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (a *API) journalLimit(key string) int64 {
+	if a.Journal == nil {
+		return 0
+	}
+	return a.Journal.Limits()[key]
 }
 
 type ConnectionCheckOut struct {
@@ -393,6 +412,8 @@ func (a *API) policyStatus(ctx context.Context, in InstanceIn) (PolicyStatusOut,
 			"max_rows":           int64(a.Config.Limits.MaxRows),
 			"max_probe_per_call": int64(a.Config.Limits.MaxProbePerCall),
 			"max_duration_ms":    int64(a.Config.Limits.MaxDurationMS),
+			"max_plan_bytes":     a.journalLimit("max_plan_bytes"),
+			"max_plans":          a.journalLimit("max_plans"),
 		},
 		ArtifactRoot: boolWord(a.Config.Artifacts.Root != ""),
 		Capabilities: a.Policy.Capabilities(compat.VersionSupported),

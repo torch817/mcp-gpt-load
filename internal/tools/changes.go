@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/url"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -218,7 +218,18 @@ func (a *API) changePreview(ctx context.Context, in ChangePreviewIn) (ChangePlan
 		out.Steps = append(out.Steps, view)
 	}
 	if err := a.Journal.SavePlan(plan); err != nil {
-		return ChangePlanOut{}, toolErr("JOURNAL_WRITE_FAILED", "%s", err.Error())
+		switch {
+		case errors.Is(err, journal.ErrPlanLimit):
+			return ChangePlanOut{}, toolErr("JOURNAL_LIMIT", "%s", err.Error())
+		case errors.Is(err, journal.ErrPlanInsecure):
+			return ChangePlanOut{}, toolErr("INVALID_STEP", "%s", err.Error())
+		case errors.Is(err, journal.ErrJournalFull):
+			return ChangePlanOut{}, toolErr("JOURNAL_FULL", "%s", err.Error())
+		case errors.Is(err, journal.ErrCorrupt):
+			return ChangePlanOut{}, toolErr("JOURNAL_WRITE_FAILED", "%s", err.Error())
+		default:
+			return ChangePlanOut{}, toolErr("JOURNAL_WRITE_FAILED", "%s", err.Error())
+		}
 	}
 	out.Reversible = plan.Reversible
 	out.Risk = plan.Risk
@@ -239,7 +250,7 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 	view := PlanStepView{Index: index, Op: step.Op}
 	var upstreamOp, target, fingerprint string
 	irreversible := false
-	if err := rejectSecretURLs(index, step); err != nil {
+	if err := rejectCredentialShapes(index, step); err != nil {
 		return view, "", "", false, "", err
 	}
 	switch step.Op {
@@ -398,45 +409,25 @@ func validateStepModels(index int, raw any) error {
 	return nil
 }
 
-// rejectSecretURLs keeps the promise that a plan never carries secret input:
-// a URL with userinfo (a proxy credential) must go through the direct tool.
-func rejectSecretURLs(index int, step ChangeStep) error {
+// rejectCredentialShapes keeps the promise that a plan never stores credential
+// input: URL userinfo and a short list of credential key names are refused at
+// preview. The check is narrow and fail-closed rather than a general secret
+// classifier, and it never strips a field: a plan that would carry one is
+// refused, so nothing is persisted without the operator seeing why.
+func rejectCredentialShapes(index int, step ChangeStep) error {
 	encoded, err := json.Marshal(step)
 	if err != nil {
 		return toolErr("INVALID_STEP", "step %d could not be encoded", index)
 	}
-	var doc any
-	if err := json.Unmarshal(encoded, &doc); err != nil {
+	shape, err := journal.CredentialShapeJSON(encoded)
+	if err != nil {
 		return toolErr("INVALID_STEP", "step %d could not be decoded", index)
 	}
-	if hasSecretURL(doc) {
+	if shape != "" {
 		return toolErr("INVALID_STEP",
-			"step %d: a URL carrying userinfo is a credential and cannot be stored in a plan; call the secret-bearing tool directly", index)
+			"step %d: %s is a credential and cannot be stored in a plan; call the secret-bearing tool directly", index, shape)
 	}
 	return nil
-}
-
-func hasSecretURL(v any) bool {
-	switch x := v.(type) {
-	case map[string]any:
-		for key, child := range x {
-			if s, ok := child.(string); ok && (key == "url" || key == "base_url") {
-				if u, err := url.Parse(s); err == nil && u.User != nil {
-					return true
-				}
-			}
-			if hasSecretURL(child) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range x {
-			if hasSecretURL(child) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (a *API) groupFingerprint(ctx context.Context, instanceID string, groupID uint64) string {
@@ -487,34 +478,50 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 	defer cancel()
 	plan, err := a.Journal.LoadPlan(in.PlanID)
 	if err != nil {
-		return ChangeApplyOut{}, toolErr("PLAN_NOT_FOUND", "%s", err.Error())
+		return ChangeApplyOut{}, planLoadError(err)
 	}
 	if time.Now().UTC().After(plan.ExpiresAt) {
 		return ChangeApplyOut{}, toolErr("PLAN_EXPIRED", "plan expired at %s; create a new preview", plan.ExpiresAt.Format(time.RFC3339))
-	}
-	entries, _ := a.Journal.Entries(plan.ID, 0)
-	for _, e := range entries {
-		if e.Operation == "plan.cancel" && e.Status == journal.StatusCancelled {
-			return ChangeApplyOut{}, toolErr("PLAN_CANCELLED", "plan %s was cancelled and is terminal; create a new preview", plan.ID)
-		}
-		if e.Status == journal.StatusRunning || e.Status == journal.StatusApplied || e.Status == journal.StatusUnknown {
-			return ChangeApplyOut{}, toolErr("PLAN_ALREADY_STARTED", "plan %s already has executed steps; use gptload_operation_reconcile", plan.ID)
-		}
 	}
 	if plan.Approval == nil {
 		if err := a.Policy.AuthorizeApply(); err != nil {
 			return ChangeApplyOut{}, err
 		}
 	}
+	// ClaimApply is the single admission point: it re-checks cancel/started
+	// state and writes the durable claim under a per-plan lock, so a concurrent
+	// apply cannot execute the same plan twice and a cancel cannot slip between
+	// the check and the first side effect.
+	if err := a.Journal.ClaimApply(plan.ID); err != nil {
+		switch {
+		case errors.Is(err, journal.ErrPlanCancelled):
+			return ChangeApplyOut{}, toolErr("PLAN_CANCELLED", "plan %s was cancelled and is terminal; create a new preview", plan.ID)
+		case errors.Is(err, journal.ErrPlanAlreadyStarted):
+			return ChangeApplyOut{}, toolErr("PLAN_ALREADY_STARTED", "plan %s already has executed steps or an apply claim; use gptload_operation_reconcile", plan.ID)
+		case errors.Is(err, journal.ErrJournalFull):
+			return ChangeApplyOut{}, toolErr("JOURNAL_FULL", "%s", err.Error())
+		case errors.Is(err, journal.ErrCorrupt):
+			return ChangeApplyOut{}, toolErr("JOURNAL_READ_FAILED", "%s", err.Error())
+		default:
+			return ChangeApplyOut{}, toolErr("JOURNAL_WRITE_FAILED", "%s", err.Error())
+		}
+	}
 	out := ChangeApplyOut{PlanID: plan.ID, InstanceID: plan.Instance, Status: "applied"}
-	_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: -1, Operation: "plan.apply", Status: journal.StatusRunning})
+	journalFailed := false
 	for _, step := range plan.Steps {
 		if err := ctx.Err(); err != nil {
 			out.Steps = append(out.Steps, StepResult{Index: step.Index, Op: step.Op, Target: step.Target, Status: "cancelled"})
 			out.Status = "partial"
 			break
 		}
-		_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op, Status: journal.StatusRunning})
+		// Refuse to run a step the journal cannot record: a side effect without
+		// a local record cannot be reconciled later.
+		if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op, Status: journal.StatusRunning}); err != nil {
+			out.Steps = append(out.Steps, StepResult{Index: step.Index, Op: step.Op, Target: step.Target,
+				Status: "unknown", ErrorCode: "JOURNAL_WRITE_FAILED", Message: "the step could not be recorded, so it was not attempted"})
+			out.Status = "partial_unknown"
+			break
+		}
 		env, execErr := a.executeStep(ctx, plan.Instance, step)
 		result := StepResult{Index: step.Index, Op: step.Op, Target: step.Target}
 		if execErr != nil {
@@ -531,8 +538,10 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 					out.Status = "partial"
 				}
 			}
-			_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op,
-				Status: journal.Status(stepStatus(result.Status)), ErrorCode: te.Code, Detail: te.Message})
+			if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op,
+				Status: journal.Status(stepStatus(result.Status)), ErrorCode: te.Code, Detail: te.Message}); err != nil {
+				journalFailed = true
+			}
 			out.Steps = append(out.Steps, result)
 			if in.StopOnError {
 				out.Warnings = append(out.Warnings, "stopped after the first failure; remaining steps were not attempted")
@@ -544,15 +553,26 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 		if env != nil && env.Readback != nil {
 			result.Readback = true
 		}
-		_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op, Status: journal.StatusApplied})
+		if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op, Status: journal.StatusApplied}); err != nil {
+			journalFailed = true
+		}
 		out.Steps = append(out.Steps, result)
 	}
 	if out.Status == "applied" {
-		_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: -1, Operation: "plan.apply", Status: journal.StatusApplied})
+		if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: -1, Operation: "plan.apply", Status: journal.StatusApplied}); err != nil {
+			journalFailed = true
+		}
 	} else {
-		_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: -1, Operation: "plan.apply", Status: journal.StatusPartial, Detail: out.Status})
+		if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: -1, Operation: "plan.apply", Status: journal.StatusPartial, Detail: out.Status}); err != nil {
+			journalFailed = true
+		}
 		out.Reconcile = "run gptload_operation_reconcile with this plan_id before retrying anything"
 		out.Warnings = append(out.Warnings, "partial result: this server never reports success for a plan with failed or unknown steps")
+	}
+	if journalFailed {
+		out.Status = "partial_unknown"
+		out.Reconcile = "the local journal could not record one or more outcomes; run gptload_operation_reconcile before any retry"
+		out.Warnings = append(out.Warnings, "journal write failed: the on-disk record is incomplete, so this plan is reported unknown rather than applied")
 	}
 	return out, nil
 }
@@ -758,7 +778,7 @@ func (a *API) changeStatus(ctx context.Context, in PlanStatusIn) (PlanStatusOut,
 	}
 	plan, err := a.Journal.LoadPlan(in.PlanID)
 	if err != nil {
-		return PlanStatusOut{}, toolErr("PLAN_NOT_FOUND", "%s", err.Error())
+		return PlanStatusOut{}, planLoadError(err)
 	}
 	entries, err := a.Journal.Entries(plan.ID, 0)
 	if err != nil {
@@ -807,6 +827,19 @@ func (a *API) changeStatus(ctx context.Context, in PlanStatusIn) (PlanStatusOut,
 	return out, nil
 }
 
+// planLoadError maps a plan-store error to a stable tool code without echoing a
+// stored payload.
+func planLoadError(err error) error {
+	switch {
+	case errors.Is(err, journal.ErrPlanNotFound):
+		return toolErr("PLAN_NOT_FOUND", "plan not found")
+	case errors.Is(err, journal.ErrPlanInsecure):
+		return toolErr("PLAN_INSECURE", "the stored plan carries a credential-bearing field and is refused; create a new preview (no stored payload is read out)")
+	default:
+		return toolErr("PLAN_CORRUPT", "%s", err.Error())
+	}
+}
+
 func planToOut(plan journal.Plan) ChangePlanOut {
 	out := ChangePlanOut{
 		PlanID: plan.ID, InstanceID: plan.Instance, ExpiresAt: plan.ExpiresAt.Format(time.RFC3339),
@@ -843,15 +876,20 @@ func (a *API) changeCancel(ctx context.Context, in ChangeCancelIn) (ChangeCancel
 	}
 	plan, err := a.Journal.LoadPlan(in.PlanID)
 	if err != nil {
-		return ChangeCancelOut{}, toolErr("PLAN_NOT_FOUND", "%s", err.Error())
+		return ChangeCancelOut{}, planLoadError(err)
 	}
-	entries, _ := a.Journal.Entries(plan.ID, 0)
-	for _, e := range entries {
-		if e.Status == journal.StatusRunning || e.Status == journal.StatusApplied || e.Status == journal.StatusUnknown {
-			return ChangeCancelOut{}, toolErr("PLAN_ALREADY_STARTED", "plan has executed steps; cancellation cannot undo them")
+	if err := a.Journal.ClaimCancel(plan.ID); err != nil {
+		switch {
+		case errors.Is(err, journal.ErrPlanAlreadyStarted):
+			return ChangeCancelOut{}, toolErr("PLAN_ALREADY_STARTED", "plan has executed steps or is executing; cancellation cannot undo them")
+		case errors.Is(err, journal.ErrJournalFull):
+			return ChangeCancelOut{}, toolErr("JOURNAL_FULL", "%s", err.Error())
+		case errors.Is(err, journal.ErrCorrupt):
+			return ChangeCancelOut{}, toolErr("JOURNAL_READ_FAILED", "%s", err.Error())
+		default:
+			return ChangeCancelOut{}, toolErr("JOURNAL_WRITE_FAILED", "%s", err.Error())
 		}
 	}
-	_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, Operation: "plan.cancel", StepIndex: -1, Status: journal.StatusCancelled})
 	return ChangeCancelOut{PlanID: plan.ID, Status: "cancelled"}, nil
 }
 
@@ -909,9 +947,12 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 	}
 	plan, err := a.Journal.LoadPlan(in.PlanID)
 	if err != nil {
-		return ReconcileOut{}, toolErr("PLAN_NOT_FOUND", "%s", err.Error())
+		return ReconcileOut{}, planLoadError(err)
 	}
-	entries, _ := a.Journal.Entries(plan.ID, 0)
+	entries, err := a.Journal.Entries(plan.ID, 0)
+	if err != nil {
+		return ReconcileOut{}, toolErr("JOURNAL_READ_FAILED", "%s", err.Error())
+	}
 	lastStatus := map[int]journal.Entry{}
 	for _, e := range entries {
 		if e.StepIndex >= 0 && e.Status != journal.StatusRunning {
@@ -1025,12 +1066,12 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 func RegisterChanges(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_change_preview", Title: "Preview a change set",
-		Description: "Validate typed steps, record expected-before fingerprints and store a bounded plan. Secret-bearing operations are refused.",
+		Description: "Validate typed steps, record expected-before fingerprints and store one bounded plan. Credential shapes in any step body are refused; the plan store is capped and expired plans are retired.",
 		Annotations: readOnly(),
 	}, a.changePreview)
 	add(s, &mcp.Tool{
 		Name: "gptload_change_apply", Title: "Apply an approved plan",
-		Description: "Apply a stored plan step by step. Requires a local operator approval unless policy delegates it. Never reports success for a partial result.",
+		Description: "Apply a stored plan step by step. Admission is atomic, so two concurrent applies of one plan run once. Requires a local operator approval unless policy delegates it. Never reports success for a partial result.",
 		Annotations: mutating(true, false),
 	}, a.changeApply)
 	add(s, &mcp.Tool{
@@ -1040,7 +1081,7 @@ func RegisterChanges(s *mcp.Server, a *API) []string {
 	}, a.changeStatus)
 	add(s, &mcp.Tool{
 		Name: "gptload_change_cancel", Title: "Cancel a plan",
-		Description: "Cancel a plan that has not executed any step.",
+		Description: "Cancel a plan that has not executed any step. Cancellation is terminal and cannot race an apply.",
 		Annotations: readOnly(),
 	}, a.changeCancel)
 	add(s, &mcp.Tool{

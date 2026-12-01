@@ -57,8 +57,11 @@ upstream DTO the data follows, and typed tools (`usage`, `route_inspect`, `capab
 
 ## State
 
-* **Journal** (`state_dir`): append-only JSONL of local intent + plan files. No secrets,
-  no request bodies, no upstream payloads — ids, statuses, hashes, stable error codes.
+* **Journal** (`state_dir`): append-only JSONL of local intent + plan files. Ids,
+  statuses, hashes, stable error codes and typed step bodies; never a credential.
+  Bounded by `journal.*`: settled plans are retired after expiry + retention, plan
+  admission is capped (fails closed), and the journal compacts at its byte cap while
+  keeping in-flight evidence. Corrupt state is an error, not a skipped record.
 * **Artifacts** (`artifacts.root`): secret payloads, reports, snapshots. `0700`/
   `0600`, TTL, size cap, checksum, no symlinks, CLI-only reads.
 * Everything else is derived at call time from GPT Load. There is no analytics database
@@ -69,6 +72,7 @@ upstream DTO the data follows, and typed tools (`usage`, `route_inspect`, `capab
 ```
 preview → plan file (typed steps, expected-before fingerprints, expiry, irreversible flags)
         → operator approval (CLI) or policy delegation
+        → atomic admission (one apply per plan; a cancel racing an apply is serialised)
         → apply (sequential, per-step journal, partial/unknown states)
         → reconcile (re-read affected resources, verified / not verified / unknown)
 ```

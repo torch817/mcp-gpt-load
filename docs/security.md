@@ -12,7 +12,7 @@
 ```
 MCP client / model  --stdio-->  gpt-load-mcp  --HTTPS+Bearer-->  GPT Load  --TLS-->  providers
                                      |
-                                     +-- owner-only journal (ids/status, no secret payloads)
+                                     +-- owner-only journal (ids, statuses, typed plans)
                                      +-- owner-only artifacts (secrets, reports, snapshots)
 ```
 
@@ -45,6 +45,49 @@ Retrieve with the local CLI only:
 ```bash
 gpt-load-mcp artifact get <id> --config /etc/gpt-load-mcp/config.json
 ```
+
+### Plans and the journal
+
+A change-set plan stores typed steps: ids, targets, the operation body and the
+expected-before fingerprint. It is not a secret store. The check is narrow and
+fail-closed: a step body is refused at preview, and the store refuses again, when it
+contains
+
+* a URL with userinfo in any string (proxy credentials, group `base_url`,
+  `proxy_config` objects, `params` and `overrides` alike), or
+* a non-empty value under a known credential key (`password`, `secret`, `api_key`,
+  `auth_key`, `access_token`, `authorization`, `private_key` and similar).
+
+Nothing is stripped: a plan that would carry one is rejected with `INVALID_STEP`, so
+the operator sees why. This is not a general secret classifier — a credential hidden
+in a differently named free-form value is not detected, which is why credential
+import/reveal stays a direct tool call and never a change set.
+
+Retention is bounded and enforced:
+
+* plan files carry `expires_at`; an expired plan file is deleted only when the
+  journal proves it settled (no running or unknown step, no unanswered apply claim)
+  and the `journal.evidence_retention_hours` window after expiry has passed;
+* `journal.max_plans` and `journal.max_plan_bytes` cap the store; at the cap with
+  every plan still needed, admission fails (`JOURNAL_LIMIT`) instead of evicting
+  evidence;
+* the journal file is compacted at `journal.max_journal_bytes`, keeping every entry
+  of an in-flight plan, the newest entry of each (plan, step) and recent history; if
+  protected evidence alone exceeds the cap, appends fail (`JOURNAL_FULL`) rather
+  than dropping it;
+* a corrupt plan or journal record is an error (`PLAN_CORRUPT` /
+  `JOURNAL_READ_FAILED`), never a silently skipped line; a corrupt plan file
+  blocks plan admission until the operator inspects and removes it, and the `plans`
+  CLI names it;
+* plan files and the journal are opened with `O_NOFOLLOW` under `0700` directories
+  with mode `0600`; plan writes and claims are `O_EXCL` and land by atomic rename;
+* admission reserves room for at least one journal entry, so a full journal blocks
+  a new preview instead of producing a plan whose apply cannot be recorded.
+
+A plan file written by an older version that carries a proxy password is refused on
+load (`PLAN_INSECURE`, without echoing the payload), reported by the `plans` CLI, and
+deleted once it is expired and settled. An unresolved legacy plan is kept as
+evidence. There is no migration that reads the payload out.
 
 ## Authorization
 
@@ -96,6 +139,15 @@ that carry a base URL, auth stage proxy) are checked before the call:
 * idempotency headers only go to the seven documented routes;
 * metadata/link-local/private targets are denied before any request is made;
 * artifact traversal, symlinks, size, TTL and checksum corruption are refused;
+* no step body type can put a URL userinfo or a known credential key into a plan
+  file, and the plan store refuses one even when preview is bypassed;
+* expired settled plans are retired, a running/unknown plan is kept, the plan and
+  journal caps fail closed rather than evicting evidence, and a corrupt record is
+  an error;
+* two concurrent applies of one plan execute once, and a cancel cannot be admitted
+  between an apply's check and its first write;
+* a legacy plan file with a proxy password is refused with `PLAN_INSECURE` without
+  its payload appearing in the error;
 * secret reveal never puts the payload into the tool envelope;
 * request bodies are stripped from log results unless the role is `secret-operator`;
 * unknown versions and missing roles produce stable denials, not silent success;
