@@ -78,7 +78,8 @@ normal `tools/call` result that sets `isError: true` and carries a text message 
 it is not a JSON-RPC `error` object and has no JSON-RPC error code.
 Handler-level violations are also `isError: true`, with a JSON body carrying a stable
 code such as `INVALID_PARAMETER`. Either way the request never reaches upstream. Both
-surfaces are pinned by `tests/stdio.TestGroupModelsUpdateErrorEnvelope`.
+surfaces are pinned for `gptload_group_models_update` by
+`tests/stdio.TestGroupModelsUpdateErrorEnvelope`.
 
 * `POST /api/groups` (`gptload_group_create`)
   * `models` is **required** and must be a non-null array (an empty array is valid).
