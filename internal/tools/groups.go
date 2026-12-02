@@ -370,6 +370,17 @@ func (a *API) groupDelete(ctx context.Context, in GroupDeleteIn) (Envelope, erro
 	if err != nil {
 		return Envelope{}, err
 	}
+	// Refuse an under-privileged caller before the confirmation read: the
+	// delete itself requires admin, and the preflight get must not turn a
+	// role denial into a misleading CONFIRMATION_MISMATCH or spend an upstream
+	// request. The full role-and-version gate still runs in mutate.
+	deleteOp, ok := compat.Lookup("control.groups.delete")
+	if !ok {
+		return Envelope{}, toolErr("UNKNOWN_OPERATION", "control.groups.delete is not in the %s registry", compat.Release)
+	}
+	if err := a.Policy.AuthorizeRole(deleteOp); err != nil {
+		return Envelope{}, err
+	}
 	current, err := a.read(ctx, in.InstanceID, "control.groups.get", p, nil)
 	if err != nil {
 		return Envelope{}, err

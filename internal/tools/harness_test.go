@@ -238,6 +238,27 @@ func TestGroupDeleteRequiresMatchingName(t *testing.T) {
 	}
 }
 
+// TestGroupDeleteDeniesRoleBeforeConfirmationRead pins the F5 ordering: an
+// operator must get ROLE_DENIED without the handler reading the group first.
+// The supplied confirm_name is correct, so only the role gate can refuse it.
+func TestGroupDeleteDeniesRoleBeforeConfirmationRead(t *testing.T) {
+	h := newHarness(t, config.RoleOperator, false)
+	before := len(h.fake.Recorded())
+	_, err := h.api.groupDelete(h.ctx(), GroupDeleteIn{GroupID: 2, ConfirmName: "beta"})
+	mustCode(t, err, "ROLE_DENIED")
+	for _, r := range h.fake.Recorded()[before:] {
+		if r.Method == "GET" && strings.HasPrefix(r.Path, "/api/groups/") {
+			t.Fatalf("role-denied delete read upstream: %s %s", r.Method, r.Path)
+		}
+	}
+	if len(h.fake.Recorded()) != before {
+		t.Fatalf("role-denied delete made %d upstream request(s), want 0", len(h.fake.Recorded())-before)
+	}
+	if _, ok := h.fake.Groups[2]; !ok {
+		t.Fatal("role-denied delete must not remove the group")
+	}
+}
+
 func TestCredentialRevealGoesToArtifactOnly(t *testing.T) {
 	h := newHarness(t, config.RoleSecretOperator, false)
 	env := mustOK(t)(h.api.credentialReveal(h.ctx(), SecretCredentialIn{GroupID: 1, CredentialID: 1}))

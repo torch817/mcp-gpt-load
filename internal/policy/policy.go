@@ -113,17 +113,30 @@ func scopeRank(s compat.Scope) int {
 	return 99
 }
 
+// AuthorizeRole checks only the configured role against an operation's scope.
+//
+// It exists for handlers that must refuse an under-privileged caller before a
+// preflight read of the target, so a denied call causes no upstream traffic.
+// It is not a substitute for Authorize: every upstream call still passes the
+// full role-and-version gate in prepare.
+func (p *Policy) AuthorizeRole(op compat.Operation) error {
+	if op.Internal != "" && op.Retired {
+		return deny("RETIRED_ROUTE", "%s is retired in %s", op.ID, compat.Release)
+	}
+	if rank(p.role) < scopeRank(op.Scope) {
+		return deny("ROLE_DENIED", "role %s cannot run %s (requires %s)", p.role, op.ID, op.Scope)
+	}
+	return nil
+}
+
 // Authorize checks the role and the upstream version state.
 //
 // version == compat.VersionUnknown/Missing blocks every write, probe and
 // secret operation; reads remain available because they are validated against
 // the declared response shapes and cannot corrupt upstream state.
 func (p *Policy) Authorize(op compat.Operation, version compat.VersionStatus) error {
-	if op.Internal != "" && op.Retired {
-		return deny("RETIRED_ROUTE", "%s is retired in %s", op.ID, compat.Release)
-	}
-	if rank(p.role) < scopeRank(op.Scope) {
-		return deny("ROLE_DENIED", "role %s cannot run %s (requires %s)", p.role, op.ID, op.Scope)
+	if err := p.AuthorizeRole(op); err != nil {
+		return err
 	}
 	if op.Effect != compat.EffectRead && version != compat.VersionSupported {
 		return deny("UPSTREAM_VERSION_UNVERIFIED",

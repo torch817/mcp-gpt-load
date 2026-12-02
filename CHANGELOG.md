@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+* `gptload_group_delete` now checks the configured role before the confirmation read.
+  An under-privileged caller gets `ROLE_DENIED` with zero upstream requests instead of a
+  misleading `CONFIRMATION_MISMATCH` after a wasted `GET`; `admin` with a wrong
+  `confirm_name` still gets `CONFIRMATION_MISMATCH`, and the confirmation gate is
+  unchanged.
+* Documentation: removed the blanket "never use `operator`/`admin`" advice. README
+  (EN/RU), `docs/security.md` and the skill now describe deliberate observer versus
+  full-admin installs, the 109-of-115 admin surface, the six secret-only tools, change-set
+  approval versus direct unjournaled writes, and GPT Load's two control principals
+  (`AUTH_KEY` = full admin; access key = GET-only on seven self-scoped routes plus
+  data-plane inference).
 * Azure OpenAI `params.endpoint` is now a guarded destination everywhere the body
   carries channel params: group create, model discovery, group settings update and the
   change-set preview/apply path (shared `guardBodyTargets`, so a carrier added later is

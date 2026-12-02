@@ -24,9 +24,15 @@ English · [Русский](README.ru.md)
 > dial**, and **direct single-call mutations are not journaled**. At this commit a cancelled
 > plan is terminal, apply re-checks the expected-before fingerprints recorded at preview, a
 > lost write response is a non-retryable `OUTCOME_UNKNOWN` naming the idempotency key that
-> was sent, and reconcile proves absence only on a `NOT_FOUND` readback. Start with
-> `policy.role: "observer"` against a test gateway. Do not give an autonomous agent an
-> `operator` or `admin` role, and do not enable `policy.allow_unapproved_apply`.
+> was sent, and reconcile proves absence only on a `NOT_FOUND` readback. Choose the
+> posture deliberately: `policy.role: "observer"` for read-only analytics, or
+> `policy.role: "admin"` for full gateway management (109 of the 115 tools — every
+> operation outside the six-tool secret scope, including destructive ones).
+> `secret-operator` is a separate decision that adds the six reveal/export tools.
+> Keep the client's own approval gate:
+> with Hermes `trust: untrusted`, every write-capable MCP call still asks the user.
+> `policy.allow_unapproved_apply: true` removes only the extra out-of-chat
+> `gpt-load-mcp approve` step for change sets; it does not bypass that client gate.
 
 > **Pinned to GPT-Load `v2.0.0-rc.67`.** Upstream has since published `v2.0.0-rc.68`.
 > Against any other version this server stays **read-only**: writes, probes and secret
@@ -81,6 +87,24 @@ mutate the gateway. `state_dir` holds the plan journal and artifacts and may be 
 `base_url` with the address of your gateway. The key value lives only in that
 environment variable (or in a `0600` file named by `auth_key_file`), never in the config
 file.
+
+That example is a deliberate read-only install. `observer` is also the config default,
+so an omitted role cannot mutate the gateway. Choose one posture and record it:
+
+- **Observer / analytics:** keep `policy.role: "observer"`. Reads, usage, logs and route
+  inspection work; every write, probe and secret operation returns `ROLE_DENIED`.
+- **Full gateway management:** set `policy.role: "admin"`. That reaches 109 of the 115
+  tools — every operation outside the six-tool secret scope, including
+  group/credential/proxy/price deletion, settings and channel changes. It deliberately
+  does not reach the six raw-secret reveal/export tools; those require `secret-operator`,
+  which is a strict superset and also grants deletes.
+- **`operator`** is the middle tier, not "full admin": it adds non-destructive mutations
+  and probes but cannot delete objects, change settings or channels, or delete access
+  keys and prices.
+
+Whichever role you choose, keep the MCP client's approval gate. With Hermes
+`trust: untrusted`, a tool without `readOnlyHint` asks the user before every call; the
+server's role is a second, local guard, not a replacement for that consent.
 
 `journal` bounds the server's own state: at most `max_plans` plan files of at most
 `max_plan_bytes` each, an append-only journal of at most `max_journal_bytes`, and
@@ -180,7 +204,10 @@ gptload_operation_reconcile {"plan_id":"<plan-id>"}
 
 A boolean `confirmed=true`, or a token repeated by the model, is not approval. Approval
 is a local CLI action on the host that owns the journal, or an explicit
-`policy.allow_unapproved_apply` delegation for headless automation.
+`policy.allow_unapproved_apply` delegation for headless automation. That delegation
+removes only the CLI step for change sets; the client's own approval gate is separate
+and remains in force — for example, Hermes `trust: untrusted` still asks before
+`gptload_change_apply` runs.
 
 ## What it covers
 
@@ -206,8 +233,15 @@ such as `ROLE_DENIED`, `UPSTREAM_VERSION_UNVERIFIED`, `APPROVAL_REQUIRED` or
 come back as plain-text `isError` results without a stable code, so do not parse them
 for control flow.
 
-Roles are enforced by this server, not by GPT-Load (which sees one shared `AUTH_KEY` and
-cannot attribute an action to an MCP actor):
+Roles are enforced by this server, not by GPT-Load. GPT-Load itself has two control
+principals: the `AUTH_KEY`, which is full admin on every control route, and an access
+key, which is **GET-only on seven self-scoped control routes** (`/api/auth/session`,
+`/api/home`, `/api/home/statistics`, `/api/models`, `/api/usage`, `/api/logs`,
+`/api/logs/:request_id`) and is also a **data-plane inference credential** that spends
+quota and writes usage logs. This server accepts only `auth_key_env`/`auth_key_file` and
+always sends the `AUTH_KEY`; it has no access-key credential type. So `observer` is a
+local guard, not upstream least privilege — an observer deployment still presents the
+admin key upstream and cannot attribute actions to an MCP actor.
 
 | Role | Can do |
 |---|---|
@@ -215,6 +249,15 @@ cannot attribute an action to an MCP actor):
 | `operator` | + non-destructive mutations, external probes, change-set preview/apply when approved |
 | `admin` | + destructive mutations (group/credential/proxy/price deletion, settings, channel change) |
 | `secret-operator` | + reveal/download of credentials, access keys and proxies into artifacts |
+
+Tool listing is **not** role-filtered: the server advertises all 115 tools at every
+role and gates the call instead. At `admin`, 109 are callable; the six still refused are
+`proxy_reveal`, `access_key_reveal`, `credential_reveal`, `credential_export`,
+`credentials_export_all` and `stage_oauth_complete`. `secret-operator` is a strict
+superset, not an additive "admin plus secrets" mode. Note that admin can still create or
+rotate an access key; the one-time secret goes to a `0600` artifact and the model sees
+only a mask, but the call's effect is `secret_export` and the artifact is retrievable by
+a local operator.
 
 Effects are labelled per call: `read`, `local` (plan and artifact bookkeeping, no
 upstream call), `upstream_mutation`, `upstream_destructive`, `external_probe` (may spend
@@ -235,7 +278,10 @@ provider quota), and `secret_export` (the payload never enters model context).
   expected-before fingerprints for readable targets and returns a `plan_id`;
   `change_apply` refuses without an approval recorded on this host (`APPROVAL_REQUIRED`)
   unless `policy.allow_unapproved_apply` is set, and writes a journal entry before each
-  step. A cancel is terminal and only one apply can claim a plan. Before a step runs,
+  step. That setting is explicit delegated authorization: it skips only the extra
+  out-of-chat `gpt-load-mcp approve <plan-id>` step; it does not disable the MCP
+  client's own approval gate. A cancel is terminal and only one apply can claim a
+  plan. Before a step runs,
   apply re-reads a readable target and refuses with `PRECONDITION_FAILED` when the
   fingerprint recorded at preview no longer matches; a failed preflight read is
   `PRECONDITION_READ_FAILED`/`PRECONDITION_UNAVAILABLE` and the step is not sent, so an
@@ -245,10 +291,12 @@ provider quota), and `secret_export` (the payload never enters model context).
   a readback showed; only a `NOT_FOUND` readback proves absence.
 - **Direct writes are role-gated, not plan-gated.** Single-call mutation tools
   (create/update/delete a group, credential, proxy, access key or price) execute
-  immediately at the configured role with no approval step, and those calls are **not**
-  written to the MCP journal. The journal covers plan approval, cancellation, plan steps
-  and reconciles only. If you need a recorded approval for every change, use change sets
-  instead of direct mutations.
+  immediately at the configured role with no plan and no server-side approval step, and
+  those calls are **not** written to the MCP journal. "No approval step" here is
+  server-side only: the MCP client's trust gate still applies, and with Hermes
+  `trust: untrusted` the user is asked before the call reaches the server. The journal
+  covers plan approval, cancellation, plan steps and reconciles only. If you need a
+  recorded approval for every change, use change sets instead of direct mutations.
 - **Config parsing fails closed.** Unknown config keys are rejected, a typo cannot
   silently disable a safety setting, and an unknown upstream version blocks writes
   rather than guessing. This does not make this build safe overall — see the

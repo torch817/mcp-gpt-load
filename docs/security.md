@@ -95,9 +95,19 @@ evidence. There is no migration that reads the payload out.
 ## Authorization
 
 `observer < operator < admin < secret-operator`. Destructive operations are `admin`,
-secret operations are `secret-operator`. Unknown upstream versions disable every
-non-read effect. This is MCP-side authorization; it does not protect against someone
+secret operations are `secret-operator`. `admin` is the minimum full-management role and
+can call 109 of the 115 advertised tools; `operator` cannot delete objects, change
+settings/channels, or delete access keys and prices. Tool listing is not role-filtered:
+the server advertises all 115 names and gates the call. Unknown upstream versions disable
+every non-read effect. This is MCP-side authorization; it does not protect against someone
 who steals the `AUTH_KEY` and calls GPT Load directly.
+
+GPT Load has no per-MCP-actor identity. Its two control principals are the `AUTH_KEY`
+(full admin on every control route) and an access key (GET-only on seven self-scoped
+control routes, plus a data-plane inference credential that spends quota and writes usage
+logs). This server always presents the configured `AUTH_KEY`, so even an `observer`
+deployment holds and sends the admin credential; the local role is a guard, not upstream
+least privilege.
 
 ## Outbound destination policy
 
