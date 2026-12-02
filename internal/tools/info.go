@@ -13,6 +13,7 @@ import (
 	"github.com/torch817/mcp-gpt-load/internal/config"
 	"github.com/torch817/mcp-gpt-load/internal/contracts"
 	"github.com/torch817/mcp-gpt-load/internal/instances"
+	"github.com/torch817/mcp-gpt-load/internal/journal"
 	"github.com/torch817/mcp-gpt-load/internal/policy"
 )
 
@@ -440,12 +441,31 @@ type AuditLogOut struct {
 }
 
 type journalEntryView struct {
-	At        string `json:"at"`
-	PlanID    string `json:"plan_id,omitempty"`
-	Operation string `json:"operation"`
-	Status    string `json:"status"`
-	ErrorCode string `json:"error_code,omitempty"`
-	Detail    string `json:"detail,omitempty"`
+	At             string            `json:"at"`
+	PlanID         string            `json:"plan_id,omitempty"`
+	StepIndex      int               `json:"step_index,omitempty"`
+	MutationID     string            `json:"mutation_id,omitempty"`
+	Instance       string            `json:"instance,omitempty"`
+	Tool           string            `json:"tool,omitempty"`
+	Operation      string            `json:"operation"`
+	Status         string            `json:"status"`
+	ErrorCode      string            `json:"error_code,omitempty"`
+	Detail         string            `json:"detail,omitempty"`
+	ResultHash     string            `json:"result_hash,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	MayHaveApplied bool              `json:"may_have_applied,omitempty"`
+	Target         map[string]string `json:"target,omitempty"`
+	ArtifactID     string            `json:"artifact_id,omitempty"`
+}
+
+func journalEntryViewFrom(e journal.Entry) journalEntryView {
+	return journalEntryView{
+		At: e.At.Format(time.RFC3339), PlanID: e.PlanID, StepIndex: e.StepIndex,
+		MutationID: e.MutationID, Instance: e.Instance, Tool: e.Tool,
+		Operation: e.Operation, Status: string(e.Status), ErrorCode: e.ErrorCode,
+		Detail: e.Detail, ResultHash: e.ResultHash, IdempotencyKey: e.IdempotencyKey,
+		MayHaveApplied: e.MayHaveApplied, Target: e.Target, ArtifactID: e.ArtifactID,
+	}
 }
 
 func (a *API) auditLog(ctx context.Context, in AuditLogIn) (AuditLogOut, error) {
@@ -466,10 +486,7 @@ func (a *API) auditLog(ctx context.Context, in AuditLogIn) (AuditLogOut, error) 
 	}
 	out := AuditLogOut{Note: "this is the MCP journal of its own mutation attempts, not the GPT Load audit log"}
 	for _, e := range entries {
-		out.Entries = append(out.Entries, journalEntryView{
-			At: e.At.Format(time.RFC3339), PlanID: e.PlanID, Operation: e.Operation,
-			Status: string(e.Status), ErrorCode: e.ErrorCode, Detail: e.Detail,
-		})
+		out.Entries = append(out.Entries, journalEntryViewFrom(e))
 	}
 	return out, nil
 }

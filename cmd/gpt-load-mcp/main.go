@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,7 +47,8 @@ func run(args []string) error {
 	case "serve":
 		return serve(args)
 	case "version":
-		fmt.Printf("gpt-load-mcp %s (verified GPT Load release %s)\n", Version, compat.Release)
+		fmt.Printf("gpt-load-mcp %s (verified GPT Load release %s; supported releases: %s)\n",
+			Version, compat.Release, strings.Join(compat.SupportedVersionsWithoutPrefix(), ", "))
 		return nil
 	case "doctor":
 		return doctor(args)

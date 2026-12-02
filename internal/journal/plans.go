@@ -280,7 +280,7 @@ func summarize(entries []Entry) map[string]planState {
 		case e.Operation == "plan.cancel" && e.Status == StatusCancelled:
 			st.cancelled = true
 		}
-		if e.Status == StatusRunning || e.Status == StatusUnknown {
+		if e.Status == StatusRunning || e.Status == StatusUnknown || e.Status == StatusIntent {
 			st.open = true
 		}
 		if e.Operation == "plan.apply" || e.StepIndex >= 0 {
@@ -301,6 +301,27 @@ func openPlans(entries []Entry, claimed map[string]bool) map[string]bool {
 	}
 	for id := range claimed {
 		if !states[id].finished() {
+			open[id] = true
+		}
+	}
+	return open
+}
+
+// openMutations pins direct mutation attempts whose latest phase is intent or
+// unknown. They have no plan file, so without this they would be treated as
+// orphan history and dropped after the retention window while the outcome is
+// still unresolved. A terminal applied/failed entry, or an operator
+// mutation.reconcile entry, settles them.
+func openMutations(entries []Entry) map[string]bool {
+	latest := map[string]Entry{}
+	for _, e := range entries {
+		if e.MutationID != "" {
+			latest[e.MutationID] = e
+		}
+	}
+	open := map[string]bool{}
+	for id, e := range latest {
+		if e.Status == StatusIntent || e.Status == StatusUnknown {
 			open[id] = true
 		}
 	}

@@ -1,6 +1,9 @@
 package compat
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestTableShape(t *testing.T) {
 	all := All()
@@ -63,18 +66,58 @@ func TestAmbiguousWriteClassification(t *testing.T) {
 
 func TestClassifyVersion(t *testing.T) {
 	cases := map[string]VersionStatus{
-		"":                VersionMissing,
-		"2.0.0-rc.67":     VersionSupported,
-		"v2.0.0-rc.67":    VersionSupported,
-		"2.0.0-rc.67+dev": VersionSupported,
-		"2.0.0-rc.68":     VersionUnknown,
-		"1.9.0":           VersionUnknown,
-		"2.0.0":           VersionUnknown,
+		"":                  VersionMissing,
+		"2.0.0-rc.67":       VersionSupported,
+		"v2.0.0-rc.67":      VersionSupported,
+		"2.0.0-rc.67+dev":   VersionSupported,
+		"2.0.0-rc.68":       VersionSupported,
+		"v2.0.0-rc.68":      VersionSupported,
+		"2.0.0-rc.68+dirty": VersionSupported,
+		"2.0.0-rc.69":       VersionUnknown,
+		"2.0.0-rc.68-extra": VersionUnknown,
+		"1.9.0":             VersionUnknown,
+		"2.0.0":             VersionUnknown,
 	}
 	for version, want := range cases {
 		if got := ClassifyVersion(version); got != want {
 			t.Errorf("ClassifyVersion(%q) = %s, want %s", version, got, want)
 		}
+	}
+}
+
+// TestSupportedReleasesCarryAuditMetadata pins that accepting a second
+// upstream release is an audit entry, not a range: both releases are listed
+// with their commit, audit date and the evidence that the route table did not
+// move. rc.69 has no entry and stays blocked.
+func TestSupportedReleasesCarryAuditMetadata(t *testing.T) {
+	byVersion := map[string]ReleaseAudit{}
+	for _, r := range SupportedReleases {
+		byVersion[r.Version] = r
+	}
+	rc67, ok := byVersion["2.0.0-rc.67"]
+	if !ok {
+		t.Fatal("rc.67 audit entry is missing")
+	}
+	if rc67.Commit != "92571e687fd7ce31f5f3a7cdb667c26181bc2499" || rc67.AuditedAt == "" {
+		t.Fatalf("rc.67 metadata incomplete: %+v", rc67)
+	}
+	rc68, ok := byVersion["2.0.0-rc.68"]
+	if !ok {
+		t.Fatal("rc.68 audit entry is missing")
+	}
+	if rc68.Commit != "eed3d7cb2d7f7f07c7b5592ebcec69f679853076" || rc68.AuditedAt == "" {
+		t.Fatalf("rc.68 metadata incomplete: %+v", rc68)
+	}
+	if !strings.Contains(rc68.Evidence, "http_routes.go") || !strings.Contains(rc68.Evidence, "header_rules.default") {
+		t.Fatalf("rc.68 evidence must name the identical route table and the additive surface: %q", rc68.Evidence)
+	}
+	for _, supported := range SupportedVersions {
+		if supported == "2.0.0-rc.69" || supported == "v2.0.0-rc.69" {
+			t.Fatalf("rc.69 must not be accepted: %v", SupportedVersions)
+		}
+	}
+	if Release != "2.0.0-rc.67" {
+		t.Fatalf("Release must stay the transcribed table release, got %s", Release)
 	}
 }
 

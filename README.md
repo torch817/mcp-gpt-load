@@ -21,14 +21,17 @@ English · [Русский](README.ru.md)
 > limits that remain: **outbound destination validation is literal-only — public hostnames
 > are not resolved before use, so DNS rebinding between the check and the dial is not
 > prevented**, **a managed proxy URL can change between the guard's catalog read and the
-> dial**, and **direct single-call mutations are not journaled**. At this commit a cancelled
+> dial**, and **every direct mutation now writes a durable intent before the request and a
+> terminal phase after it** (reads and readbacks are not journaled). Direct mutations still
+> have no approval step. At this commit a cancelled
 > plan is terminal, apply re-checks the expected-before fingerprints recorded at preview, a
 > lost write response is a non-retryable `OUTCOME_UNKNOWN` naming the idempotency key that
 > was sent, and reconcile proves absence only on a `NOT_FOUND` readback. Choose the
 > posture deliberately: `policy.role: "observer"` for read-only analytics, or
 > `policy.role: "admin"` for full gateway management (109 of the 115 tools — every
 > operation outside the six-tool secret scope, including destructive ones).
-> `secret-operator` is a separate decision that adds the six reveal/export tools.
+> `secret-operator` is the supported role for the full 115 and is a separate decision; the
+> shipped host config is unchanged, so activation is a later node operation.
 > Keep the client's own approval gate. With Hermes `trust: untrusted`, a write-capable
 > MCP call asks the user on the standard approval surface while the profile runs
 > approvals. `approvals.mode: off`, `/yolo`/`--yolo`, or a remembered per-tool Allow
@@ -101,6 +104,11 @@ so an omitted role cannot mutate the gateway. Choose one posture and record it:
   group/credential/proxy/price deletion, settings and channel changes. It deliberately
   does not reach the six raw-secret reveal/export tools; those require `secret-operator`,
   which is a strict superset and also grants deletes.
+- **Full 115 (secret operations):** set `policy.role: "secret-operator"` using
+  [`examples/config.secret-operator.example.json`](examples/config.secret-operator.example.json).
+  All six reveal/download/export tools become callable; every value still goes to a
+  `0600` artifact in a `0700` root, and `artifact get` is the only read path. This is the
+  supported code path exercised by `tests/stdio`; it is not activated on the shipped host.
 - **`operator`** is the middle tier, not "full admin": it adds non-destructive mutations
   and probes but cannot delete objects, change global settings
   (`gptload_settings_update`) or a group's channel, or delete access keys and prices.
@@ -235,6 +243,16 @@ field would lose the answer — a change preview returns `plan_id`, `approval_st
 `steps` and `reversible`; a diagnosis returns `facts` and `hypotheses`. A client must not
 assume one envelope for every tool.
 
+The discovery frame is bounded: the measured `tools/list` response is about 272.0 KB
+(272,049 bytes of per-tool JSON), down from 993,159 bytes. Removing only the dead
+`Envelope.report` measured 270,648 bytes; the additive journal output fields
+(`mutation_id`, reconciliation identifiers) account for the remaining ~1.4 KB. The old
+payload carried the never-assigned `Envelope.report` field in 84 output schemas; that
+field is gone, while `usage_report.report` remains required and populated. Every tool
+still declares an output schema, and the names are unchanged. The budget test fails if
+the total exceeds 300 KB, any of the 84 envelope schemas exceeds 3,000 bytes, or a usage
+schema exceeds 10,000 bytes.
+
 Handler-level business failures are MCP tool errors (`isError: true`) with a stable code
 such as `ROLE_DENIED`, `UPSTREAM_VERSION_UNVERIFIED`, `APPROVAL_REQUIRED` or
 `PRECONDITION_FAILED`. Argument-schema violations are rejected before the handler and
@@ -297,17 +315,26 @@ provider quota), and `secret_export` (the payload never enters model context).
   atomic CAS: a concurrent edit can still land between the check and the write. A create
   step has no earlier object and therefore carries no fingerprint. Reconcile reports what
   a readback showed; only a `NOT_FOUND` readback proves absence.
-- **Direct writes are role-gated, not plan-gated.** Single-call mutation tools
+- **Every mutation attempt is journaled.** Single-call mutation tools
   (create/update/delete a group, credential, proxy, access key or price) execute
-  immediately at the configured role with no plan and no server-side approval step, and
-  those calls are **not** written to the MCP journal. "No approval step" here is
-  server-side only: while the host runs approvals the MCP client's trust gate still
-  applies, and with Hermes `trust: untrusted` plus `approvals.mode` `smart`/`manual`
-  the user is asked before the call reaches the server. With `approvals.mode: off`,
-  YOLO, or a remembered per-tool Allow no prompt appears, and the configured role is
-  the only gate left. The journal
-  covers plan approval, cancellation, plan steps and reconciles only. If you need a
-  recorded approval for every change, use change sets instead of direct mutations.
+  immediately at the configured role with no plan and no server-side approval step. The
+  shared `invoke` boundary appends a durable `intent` entry (fsynced) after every local
+  gate and immediately before the request is sent, then exactly one terminal phase:
+  `applied`, `failed` for a definite refusal, or `unknown` with `may_have_applied` for a
+  lost/ambiguous response. If the intent cannot be written, nothing is sent; if the
+  terminal phase cannot be written, the call is reported as `OUTCOME_UNKNOWN`, never
+  success. Reads and post-mutation readbacks are not journaled. The mutation id is
+  returned in `meta.mutation_id` or in the error details, and
+  `gptload_operation_get` / `gptload_operation_reconcile` accept it; reconcile is
+  read-only and can attach `mutation.reconcile` evidence without retrying. The journal
+  stores ids, codes, hashes, artifact ids/hashes and multipart file names/sha256s only —
+  never bodies, headers, secret values or upstream messages. Multi-step plan correlation
+  is carried down to the same boundary, so a step is logged exactly once per phase.
+  "No approval step" here is server-side only: while the host runs approvals the MCP
+  client's trust gate still applies, and with Hermes `trust: untrusted` plus
+  `approvals.mode` `smart`/`manual` the user is asked before the call reaches the
+  server. If you need a recorded approval for every change, use change sets instead of
+  direct mutations.
 - **Config parsing fails closed.** Unknown config keys are rejected, a typo cannot
   silently disable a safety setting, and an unknown upstream version blocks writes
   rather than guessing. This does not make this build safe overall — see the
@@ -320,10 +347,10 @@ provider quota), and `secret_export` (the payload never enters model context).
   private address at dial time (DNS rebinding) without the policy seeing it. A managed
   proxy (`proxy_id`) or an out-of-band edit of the proxy catalog can change the effective
   URL between the guard's catalog read and the dial. Both remain open.
-- Direct single-call mutations (create/update/delete a group, credential, proxy, access
-  key or price) execute at the configured role with no approval step and are **not**
-  written to the MCP journal. Only plans, approvals, cancellations, plan steps and
-  reconciles are journaled. Use change sets when you need a recorded approval.
+- Direct single-call mutations still have no approval step, but they are journaled:
+  intent before send and one terminal phase, with a returned mutation id. A journal that
+  cannot record the intent blocks the send; a failed terminal write is reported unknown.
+  The journal is not an approval or a transaction.
 - Applying a plan is claimed once per journal, but a plan file copied to another host is
   outside that claim; `group_create` steps also have no expected-before fingerprint,
   because there is no earlier object to compare. Treat a restored or copied plan store as
@@ -337,12 +364,19 @@ complete safety control in this build.
 | Upstream release | Status | Behaviour |
 |---|---|---|
 | `v2.0.0-rc.67` (with or without the `v` prefix; build metadata after `+` is accepted) | `supported` | full surface, according to the configured role |
-| anything else, including `v2.0.0-rc.68` (current upstream latest) | `unknown` | reads only; writes, probes and secret operations return `UPSTREAM_VERSION_UNVERIFIED` |
+| `v2.0.0-rc.68` (same `+` rule) | `supported` | full surface; accepted on an audit entry showing the control route table is byte-identical to rc.67 (93 routes) and that `header_rules.default` is additive |
+| anything else, including `v2.0.0-rc.69` | `unknown` | reads only; writes, probes and secret operations return `UPSTREAM_VERSION_UNVERIFIED` |
 
 The route table, DTO shapes and idempotency rules are pinned per release; a new upstream
-release requires a re-audit and a new adapter entry. There is no "assume latest" mode and
-no silent route probing. Exact coverage, internal-only routes and the honest gaps are in
-[docs/compatibility.md](docs/compatibility.md).
+release requires a re-audit and a new entry in `compat.SupportedReleases`. There is no
+"assume latest" mode and no silent route probing. Exact coverage, internal-only routes and
+the honest gaps are in [docs/compatibility.md](docs/compatibility.md).
+
+The code supports the full 115-tool surface under `secret-operator`, and
+`tests/stdio` exercises all six secret operations plus OAuth reachability against the fake
+API only. This repository does not change the host's role; the shipped host config stays
+`admin` (109 callable) until a separate activation step rewrites it, restarts, and proves
+`hermes mcp test gpt-load` reports 115 with one gated reveal and admin still denied.
 
 This is a working implementation, not a production certification. CI runs `gofmt`,
 `go vet`, `go test ./...`, `go test -race ./...`, a build, a catalog check and a

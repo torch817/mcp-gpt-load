@@ -52,12 +52,29 @@ func writeConfig(t *testing.T, dir, baseURL, role string) string {
 	return path
 }
 
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 type session struct {
 	t      *testing.T
 	cmd    *exec.Cmd
 	stdin  *os.File
 	stdout *bufio.Reader
-	stderr *strings.Builder
+	stderr *lockedBuffer
 	nextID int
 }
 
@@ -73,7 +90,7 @@ func startSession(t *testing.T, bin, configPath, authKey string) *session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr strings.Builder
+	var stderr lockedBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

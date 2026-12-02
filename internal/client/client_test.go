@@ -228,6 +228,35 @@ func TestProcessHealth(t *testing.T) {
 	}
 }
 
+func TestSecretDownloadAcceptsRawBodyOnlyOnDownloadRoutes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("exported-credential-line\n"))
+	}))
+	defer srv.Close()
+	c := newClient(t, srv.URL)
+
+	resp, err := c.Do(context.Background(), Call{Op: compat.MustLookup("control.group-credentials.download"), Params: map[string]string{"group_id": "1", "credential_id": "1"}})
+	if err != nil {
+		t.Fatalf("raw download body must be accepted: %v", err)
+	}
+	if string(resp.Data) != "exported-credential-line\n" {
+		t.Fatalf("raw body = %q", resp.Data)
+	}
+
+	// A reveal route is expected to return the JSON envelope; a malformed body
+	// must stay a hard decode error instead of being accepted as secret data.
+	if _, err := c.Do(context.Background(), Call{Op: compat.MustLookup("control.group-credentials.reveal"), Params: map[string]string{"group_id": "1", "credential_id": "1"}}); err == nil {
+		t.Fatal("a non-JSON reveal response was accepted")
+	} else {
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Code != "RESPONSE_DECODE" {
+			t.Fatalf("expected RESPONSE_DECODE, got %v", err)
+		}
+	}
+}
+
 func TestErrorAmbiguityClassification(t *testing.T) {
 	cases := []struct {
 		name string

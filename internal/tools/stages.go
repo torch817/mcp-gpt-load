@@ -169,21 +169,30 @@ func (a *API) stageOAuthComplete(ctx context.Context, in StageOAuthCompleteIn) (
 	if err := requireNonEmpty("callback_url", in.CallbackURL); err != nil {
 		return Envelope{}, err
 	}
-	env, err := a.invokeEnvelope(ctx, in.InstanceID, "control.credential-stages.oauth-callback", p, map[string]any{"callback_url": in.CallbackURL}, "")
+	_, env, err := a.invokeWithPost(ctx, in.InstanceID, "control.credential-stages.oauth-callback", p, nil, map[string]any{"callback_url": in.CallbackURL}, "", func(env *Envelope) (string, string, error) {
+		resultHash, artifactID := "", ""
+		if a.Artifacts != nil {
+			meta, putErr := a.Artifacts.Put(artifacts.KindSecret, env.RawData(), artifacts.Meta{
+				Operation: "control.credential-stages.oauth-callback", Instance: env.InstanceID,
+				Source: "oauth completion", ContentType: "application/json", Note: "oauth completion result",
+			})
+			if putErr != nil {
+				return "", "", toolErr("ARTIFACT_WRITE_FAILED", "%s", putErr.Error())
+			}
+			env.Artifact = &meta
+			resultHash, artifactID = meta.SHA256, meta.ID
+		}
+		env.SetData(mustJSON(map[string]any{"completed": true, "stage_id": in.StageID}))
+		env.Warnings = append(env.Warnings,
+			"the callback URL contains a one-time code and state; it is not echoed, stored in the journal or written to logs")
+		if resultHash == "" {
+			resultHash = hashBytes(env.RawData())
+		}
+		return resultHash, artifactID, nil
+	})
 	if err != nil {
 		return Envelope{}, err
 	}
-	if a.Artifacts != nil {
-		if meta, putErr := a.Artifacts.Put(artifacts.KindSecret, env.RawData(), artifacts.Meta{
-			Operation: "control.credential-stages.oauth-callback", Instance: env.InstanceID,
-			Source: "oauth completion", ContentType: "application/json", Note: "oauth completion result",
-		}); putErr == nil {
-			env.Artifact = &meta
-		}
-	}
-	env.SetData(mustJSON(map[string]any{"completed": true, "stage_id": in.StageID}))
-	env.Warnings = append(env.Warnings,
-		"the callback URL contains a one-time code and state; it is not echoed, stored in the journal or written to logs")
 	return *env, nil
 }
 

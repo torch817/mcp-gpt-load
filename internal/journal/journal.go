@@ -41,6 +41,7 @@ type Status string
 const (
 	StatusPlanned    Status = "planned"
 	StatusApproved   Status = "approved"
+	StatusIntent     Status = "intent"
 	StatusRunning    Status = "running"
 	StatusApplied    Status = "applied"
 	StatusFailed     Status = "failed"
@@ -50,16 +51,53 @@ const (
 	StatusReconciled Status = "reconciled"
 )
 
+// allowedStatuses is the closed set the reader accepts. An unknown status is a
+// corrupt record, not an extension point: a typo must not turn an attempt into
+// a silent no-op.
+var allowedStatuses = map[Status]bool{
+	StatusPlanned: true, StatusApproved: true, StatusIntent: true, StatusRunning: true,
+	StatusApplied: true, StatusFailed: true, StatusPartial: true, StatusUnknown: true,
+	StatusCancelled: true, StatusReconciled: true,
+}
+
+// FileRef is the multipart-file evidence stored instead of file bytes.
+type FileRef struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+}
+
+// Entry is one journal record.
+//
+// Schema 0 entries are the legacy v1 shape and are decoded with unknown fields
+// refused. Schema 2 entries are written by the unified mutation journal: they
+// add mutation correlation, a sanitized target, artifact ids/hashes and
+// multipart file names/hashes, and tolerate additive fields so a future minor
+// field does not make the journal unreadable. The upgrade is one-way: an older
+// binary refuses a schema-2 file (back it up before downgrading).
+//
+// The journal never stores request bodies, headers, secret values or upstream
+// detail messages for mutations. Target is an allowlisted map of path ids and
+// Files carries names and sha256s only.
 type Entry struct {
-	At         time.Time `json:"at"`
-	PlanID     string    `json:"plan_id,omitempty"`
-	StepIndex  int       `json:"step_index,omitempty"`
-	Operation  string    `json:"operation"`
-	Status     Status    `json:"status"`
-	ErrorCode  string    `json:"error_code,omitempty"`
-	ResultHash string    `json:"result_hash,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	Actor      string    `json:"actor"`
+	Schema         int               `json:"schema,omitempty"`
+	At             time.Time         `json:"at"`
+	PlanID         string            `json:"plan_id,omitempty"`
+	StepIndex      int               `json:"step_index,omitempty"`
+	MutationID     string            `json:"mutation_id,omitempty"`
+	Instance       string            `json:"instance,omitempty"`
+	Tool           string            `json:"tool,omitempty"`
+	Operation      string            `json:"operation"`
+	Status         Status            `json:"status"`
+	ErrorCode      string            `json:"error_code,omitempty"`
+	ResultHash     string            `json:"result_hash,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	MayHaveApplied bool              `json:"may_have_applied,omitempty"`
+	Target         map[string]string `json:"target,omitempty"`
+	ArtifactID     string            `json:"artifact_id,omitempty"`
+	Files          []FileRef         `json:"files,omitempty"`
+	Detail         string            `json:"detail,omitempty"`
+	Actor          string            `json:"actor"`
 }
 
 // Bounds. They are the safe defaults; config and Options override them.
@@ -92,6 +130,11 @@ type Options struct {
 	EvidenceRetention time.Duration
 	// Now is injectable for deterministic retention tests; nil means time.Now.
 	Now func() time.Time
+	// AppendHook injects a durable-write failure for fault tests. It runs
+	// under the journal lock after the entry is normalized and before the
+	// bytes are written; a non-nil error aborts the append. Production leaves
+	// it nil.
+	AppendHook func(Entry) error
 }
 
 type Journal struct {
@@ -103,6 +146,7 @@ type Journal struct {
 	maxPlanBytes    int64
 	maxJournalBytes int64
 	retention       time.Duration
+	appendHook      func(Entry) error
 }
 
 func Open(dir string) (*Journal, error) {
@@ -127,6 +171,7 @@ func OpenWithOptions(opts Options) (*Journal, error) {
 		maxPlanBytes:    opts.MaxPlanBytes,
 		maxJournalBytes: opts.MaxJournalBytes,
 		retention:       opts.EvidenceRetention,
+		appendHook:      opts.AppendHook,
 	}
 	if j.now == nil {
 		j.now = time.Now
@@ -191,6 +236,7 @@ func (j *Journal) Append(e Entry) error {
 }
 
 func (j *Journal) appendEntryLocked(e Entry) error {
+	e.Schema = 2
 	if e.At.IsZero() {
 		e.At = j.now().UTC()
 	} else {
@@ -198,6 +244,11 @@ func (j *Journal) appendEntryLocked(e Entry) error {
 	}
 	if e.Actor == "" {
 		e.Actor = "operator-local"
+	}
+	if j.appendHook != nil {
+		if err := j.appendHook(e); err != nil {
+			return err
+		}
 	}
 	line, err := json.Marshal(e)
 	if err != nil {
@@ -216,6 +267,18 @@ func (j *Journal) appendEntryLocked(e Entry) error {
 // Entries returns journal entries, oldest first, optionally filtered by plan.
 // A malformed record is an error, not a skipped line.
 func (j *Journal) Entries(planID string, limit int) ([]Entry, error) {
+	return j.entriesFilter(planID, "", limit)
+}
+
+// EntriesByMutation returns the records of one mutation attempt, oldest first.
+func (j *Journal) EntriesByMutation(mutationID string, limit int) ([]Entry, error) {
+	if mutationID == "" {
+		return nil, errors.New("mutation id is required")
+	}
+	return j.entriesFilter("", mutationID, limit)
+}
+
+func (j *Journal) entriesFilter(planID, mutationID string, limit int) ([]Entry, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	all, err := j.readEntriesLocked()
@@ -225,6 +288,9 @@ func (j *Journal) Entries(planID string, limit int) ([]Entry, error) {
 	var out []Entry
 	for _, e := range all {
 		if planID != "" && e.PlanID != planID {
+			continue
+		}
+		if mutationID != "" && e.MutationID != mutationID {
 			continue
 		}
 		out = append(out, e)
@@ -255,10 +321,22 @@ func (j *Journal) readEntriesLocked() ([]Entry, error) {
 			continue
 		}
 		var e Entry
+		// Schema is the compatibility switch: v1 lines stay strict, v2 lines
+		// tolerate additive fields. Peek first so an unknown v1 field is still
+		// refused exactly as before.
+		var probe struct {
+			Schema int `json:"schema"`
+		}
+		_ = json.Unmarshal(line, &probe)
 		dec := json.NewDecoder(bytes.NewReader(line))
-		dec.DisallowUnknownFields()
+		if probe.Schema < 2 {
+			dec.DisallowUnknownFields()
+		}
 		if err := dec.Decode(&e); err != nil || (e.Operation == "" && e.PlanID == "") {
 			return nil, fmt.Errorf("%w: line %d of %s is not a journal entry", ErrCorrupt, lineNo, j.path)
+		}
+		if !allowedStatuses[e.Status] {
+			return nil, fmt.Errorf("%w: line %d of %s has unknown status %q", ErrCorrupt, lineNo, j.path, e.Status)
 		}
 		out = append(out, e)
 	}
@@ -338,6 +416,7 @@ func (j *Journal) compactLocked() error {
 		return err
 	}
 	open := openPlans(entries, claims)
+	mutations := openMutations(entries)
 	cutoff := j.now().UTC().Add(-j.retention)
 	keep := make([]Entry, 0, len(entries))
 	seen := map[string]bool{}
@@ -345,6 +424,8 @@ func (j *Journal) compactLocked() error {
 		e := entries[i]
 		key := e.PlanID + "\x00" + strconv.Itoa(e.StepIndex)
 		switch {
+		case e.MutationID != "" && mutations[e.MutationID]:
+			keep = append(keep, e)
 		case open[e.PlanID]:
 			keep = append(keep, e)
 		case files[e.PlanID]:

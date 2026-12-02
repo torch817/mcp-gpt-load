@@ -2,8 +2,10 @@
 //
 // The table below is transcribed from internal/control/http_routes.go of
 // tbphp/gpt-load v2.0.0-rc.67 (commit 92571e687fd7ce31f5f3a7cdb667c26181bc2499).
-// It is deliberately rc.67-only: an unknown upstream version blocks writes
-// until a maintainer re-audits the table.
+// rc.68 (commit eed3d7cb2d7f7f07c7b5592ebcec69f679853076) is accepted on the
+// evidence that its control route table is byte-identical; it adds no route.
+// This is not an rc.67-only range: an upstream version without its own audit
+// entry blocks writes until a maintainer re-audits the table.
 package compat
 
 import (
@@ -13,11 +15,60 @@ import (
 	"strings"
 )
 
-// Release is the upstream release this table was verified against.
+// Release is the upstream release this table was transcribed from. It stays
+// the audited route table even when a later release is accepted on evidence
+// that its control route table is byte-identical.
 const Release = "2.0.0-rc.67"
 
+// ReleaseAudit records why an upstream release is accepted. Accepting a
+// release is an audit entry, never a range: a new release needs its own row
+// with the evidence inspected.
+type ReleaseAudit struct {
+	Version   string
+	Commit    string
+	AuditedAt string
+	Kind      string
+	Evidence  string
+}
+
+// SupportedReleases is the audited acceptance list, oldest first.
+var SupportedReleases = []ReleaseAudit{
+	{
+		Version:   "2.0.0-rc.67",
+		Commit:    "92571e687fd7ce31f5f3a7cdb667c26181bc2499",
+		AuditedAt: "2026-11-24",
+		Kind:      "transcribed",
+		Evidence:  "route table transcribed from internal/control/http_routes.go; 93 controlRoute entries",
+	},
+	{
+		Version:   "2.0.0-rc.68",
+		Commit:    "eed3d7cb2d7f7f07c7b5592ebcec69f679853076",
+		AuditedAt: "2026-11-27",
+		Kind:      "additive",
+		Evidence:  "internal/control/http_routes.go sha256 d9e69058cc969574279a9159ac186c7679629fcc4e49aab5fd711a042e8d3426 identical to rc.67, 93 routes at both SHAs; header_rules.default additive on settings/group detail and accepted on writes",
+	},
+}
+
 // SupportedVersions lists accepted /api/system/info version strings.
-var SupportedVersions = []string{Release, "v" + Release}
+var SupportedVersions = supportedVersionStrings()
+
+func supportedVersionStrings() []string {
+	out := make([]string, 0, len(SupportedReleases)*2)
+	for _, r := range SupportedReleases {
+		out = append(out, r.Version, "v"+r.Version)
+	}
+	return out
+}
+
+// SupportedVersionsWithoutPrefix returns the audited release versions without
+// their v-prefixed alias, for human-readable version output.
+func SupportedVersionsWithoutPrefix() []string {
+	out := make([]string, 0, len(SupportedReleases))
+	for _, r := range SupportedReleases {
+		out = append(out, r.Version)
+	}
+	return out
+}
 
 // Effect describes what a call does outside this process.
 type Effect string
@@ -72,9 +123,11 @@ func (o Operation) Secret() bool { return o.Effect == EffectSecret }
 // Probe reports whether the call can leave the GPT Load process.
 func (o Operation) Probe() bool { return o.Effect == EffectExternal }
 
-// Write reports whether the call can mutate upstream state.
+// Write reports whether the call can mutate upstream state. Almost all writes
+// are EffectMutation/EffectDestructive/EffectSecret; model-prices.sync is
+// labelled an external probe but persists price state, so it is journaled too.
 func (o Operation) Write() bool {
-	return o.Effect == EffectMutation || o.Effect == EffectDestructive || o.Effect == EffectSecret
+	return o.Effect == EffectMutation || o.Effect == EffectDestructive || o.Effect == EffectSecret || o.ID == "control.model-prices.sync"
 }
 
 // AmbiguousWrite reports whether a failed call may still have changed upstream

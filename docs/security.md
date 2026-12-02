@@ -75,11 +75,13 @@ Retention is bounded and enforced:
   every plan still needed, admission fails (`JOURNAL_LIMIT`) instead of evicting
   evidence;
 * the journal file is compacted at `journal.max_journal_bytes`, keeping every entry
-  of an in-flight plan, the newest entry of each (plan, step) and recent history; if
+  of an in-flight plan, every entry of a direct mutation whose latest phase is `intent`
+  or `unknown`, the newest entry of each (plan, step) and recent history; if
   protected evidence alone exceeds the cap, appends fail (`JOURNAL_FULL`) rather
   than dropping it;
 * a corrupt plan or journal record is an error (`PLAN_CORRUPT` /
-  `JOURNAL_READ_FAILED`), never a silently skipped line; a corrupt plan file
+  `JOURNAL_READ_FAILED`), never a silently skipped line; an unknown journal status is
+  corrupt too, so a typo cannot turn an attempt into a silent no-op. A corrupt plan file
   blocks plan admission until the operator inspects and removes it, and the `plans`
   CLI names it;
 * plan files and the journal are opened with `O_NOFOLLOW` under `0700` directories
@@ -92,11 +94,49 @@ load (`PLAN_INSECURE`, without echoing the payload), reported by the `plans` CLI
 deleted once it is expired and settled. An unresolved legacy plan is kept as
 evidence. There is no migration that reads the payload out.
 
+### Direct mutation journal
+
+Every actual mutation carrier — JSON single calls, multipart stage imports, and the
+secret reveal/download/export paths — goes through one boundary in `invoke`. After all
+local gates (role, upstream version, destination guard, query clamp, idempotency-key
+validation) and immediately before the request is sent, it appends a durable, fsynced
+`intent` entry. It then appends exactly one terminal phase: `applied`, `failed` for a
+definite refusal, or `unknown` with `may_have_applied` for a transport/5xx/undecodable
+response. Reads and post-mutation readbacks take the same path but are not journaled.
+If the intent cannot be written, nothing is sent. If the terminal phase cannot be
+written, the call returns `OUTCOME_UNKNOWN` (never success) and the intent remains open
+for compaction.
+
+* The entry carries `mutation_id`, instance, tool, operation, sanitized path ids,
+  `may_have_applied`, the idempotency key that was sent, a result hash, and artifact
+  id/sha256 for secret carriers. It never stores request bodies, headers, secret values
+  or upstream detail messages. Multipart files are recorded as name/size/sha256 only.
+  External probes are not journaled because they do not persist configuration; the one
+  exception is `model-prices.sync`, which writes price state and therefore goes through
+  the same mutation boundary.
+* The caller receives `meta.mutation_id` on success and `details.mutation_id` on failure.
+  `gptload_operation_get` accepts `plan_id` or `mutation_id` (exactly one), and
+  `gptload_operation_reconcile` accepts either. Direct reconcile is read-only: it uses
+  the recorded sanitized target ids with the same recipes as plan reconcile, reports
+  `unknown` when no recipe exists, appends one `mutation.reconcile` evidence entry, and
+  never retries or repairs.
+* Plan steps are correlated through the same boundary instead of the old step-level
+  appends: a three-step apply records six step entries (intent + terminal per step) plus
+  two `plan.apply` entries (the claim and the terminal summary). A pre-send refusal
+  records one `failed` entry with the stable code and no upstream message.
+* Journal schema is per-entry: legacy v1 lines are decoded with unknown fields refused;
+  v2 lines carry `schema:2` and tolerate additive fields. The upgrade is one-way — back
+  up `journal.jsonl` before the first v2 write; downgrade means restoring that backup.
+  Compaction preserves the per-entry schema form and never drops unresolved direct mutations.
+
 ## Authorization
 
 `observer < operator < admin < secret-operator`. Destructive operations are `admin`,
 secret operations are `secret-operator`. `admin` is the minimum full-management role and
-can call 109 of the 115 advertised tools; `operator` cannot delete objects, change
+can call 109 of the 115 advertised tools; `secret-operator` reaches all 115, including
+the six reveal/export/oauth-complete tools. The supported activation fixture is
+`examples/config.secret-operator.example.json`; the shipped host config remains `admin`
+until a separate node operation changes it. `operator` cannot delete objects, change
 global settings (`gptload_settings_update`) or a group's channel, or delete access keys
 and prices — group settings updates (`gptload_group_settings_update`) are operator-scope.
 Tool listing is not role-filtered:

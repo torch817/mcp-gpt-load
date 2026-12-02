@@ -1,14 +1,25 @@
-# Compatibility — GPT Load rc.67
+# Compatibility — GPT Load rc.67 / rc.68
 
-## Pinned release
+## Pinned releases
 
 | Item | Value |
 |---|---|
 | Project | https://github.com/tbphp/gpt-load |
-| Tag | `v2.0.0-rc.67` |
-| Commit | `92571e687fd7ce31f5f3a7cdb667c26181bc2499` |
-| Control routes | 93 registered `controlRoute(` entries (one is the retired 404) |
+| Tag (transcribed table) | `v2.0.0-rc.67` |
+| Commit (transcribed table) | `92571e687fd7ce31f5f3a7cdb667c26181bc2499` |
+| Accepted additive release | `v2.0.0-rc.68` |
+| Commit (rc.68) | `eed3d7cb2d7f7f07c7b5592ebcec69f679853076` |
+| Control routes | 93 registered `controlRoute(` entries (one is the retired 404) at both SHAs |
 | Process routes | 1 unauthenticated `GET /health` |
+
+rc.68 is accepted because `internal/control/http_routes.go` is byte-identical to rc.67
+(sha256 `d9e69058cc969574279a9159ac186c7679629fcc4e49aab5fd711a042e8d3426`, 93 routes at
+both commits). The control-plane delta is additive: `HeaderRulesResponse` gains
+`default map[string]string` in `/api/settings` and the group effective config, the same
+key is accepted on settings/group writes, and `UPSTREAM_USER_AGENT_FALLBACK` is removed
+from process config. Our settings allowlist is top-level only, so `header_rules.default`
+is forwarded verbatim; the read path preserves it because unknown fields survive in
+`data`. No local decoder blocks rc.68.
 
 Note on counts: `grep -c 'controlRoute(' internal/control/http_routes.go` returns 94
 because it also matches the `func controlRoute(` helper definition. The actual route
@@ -17,8 +28,10 @@ therefore audits **93 control route entries** and refuses the retired one locall
 
 ## How compatibility is decided
 
-The server reads `GET /api/system/info` and compares `version` with `2.0.0-rc.67`
-(build metadata after `+` is accepted). Status is one of:
+The server reads `GET /api/system/info` and compares `version` with the entries in
+`compat.SupportedReleases`: `2.0.0-rc.67` (the transcribed table) and `2.0.0-rc.68`
+(accepted on the identical-route evidence above). A `v` prefix and build metadata after
+`+` are accepted. Status is one of:
 
 | Status | Behaviour |
 |---|---|
@@ -27,7 +40,9 @@ The server reads `GET /api/system/info` and compares `version` with `2.0.0-rc.67
 | `missing` | same as `unknown`; the probe error is reported as a warning |
 
 The status is cached for 60 seconds per instance. There is no "assume latest" mode and
-no silent route probing: a new release requires a maintainer to re-audit the table.
+no silent route probing: a new release requires a maintainer to add its own audit entry
+with its own evidence. `2.0.0-rc.69` is unknown and stays blocked; the rule is exact
+match (plus `+build`), not a prefix or range.
 
 ## Route coverage
 
@@ -125,6 +140,16 @@ surfaces are pinned for `gptload_group_models_update` by
 Success envelopes from rc.67 carry `code: 0` (an integer), not the HTTP status.
 Error envelopes carry a string code such as `VALIDATION_FAILED`; the client rejects
 a string code in an HTTP 200 response as an envelope mismatch.
+
+## rc.68 additive surface: `header_rules.default`
+
+rc.68 adds a `default` map to `header_rules` in `/api/settings` and the group effective
+config, and accepts the same key on settings/group writes (validation permits it only for
+request header rules). This server forwards the nested `header_rules` document verbatim:
+the settings allowlist is top-level only, so no local validation strips or rejects
+`default`. Reads preserve it in `data` and in the settings fingerprint. Pinned by
+`internal/tools.TestSettingsForwardHeaderRulesDefault`; the control route table is
+unchanged at 93 entries and the tool set at 115 names.
 
 ## Priority normalization
 

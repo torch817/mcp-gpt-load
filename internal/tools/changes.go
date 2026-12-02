@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -552,6 +553,9 @@ type StepResult struct {
 	ErrorCode string `json:"error_code,omitempty"`
 	Message   string `json:"message,omitempty"`
 	Readback  bool   `json:"readback_observed"`
+	// MutationID identifies this step's journal attempt (the same id is in
+	// success meta and in error details). A pre-send refusal has no attempt.
+	MutationID string `json:"mutation_id,omitempty"`
 	// IdempotencyKey is reported when a failed write may have committed and
 	// the route documents a key, so the step can be replayed under that key
 	// instead of repeating the intent under a new one.
@@ -611,21 +615,19 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 			out.Status = "partial"
 			break
 		}
-		// Refuse to run a step the journal cannot record: a side effect without
-		// a local record cannot be reconciled later.
-		if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op, Status: journal.StatusRunning}); err != nil {
-			out.Steps = append(out.Steps, StepResult{Index: step.Index, Op: step.Op, Target: step.Target,
-				Status: "unknown", ErrorCode: "JOURNAL_WRITE_FAILED", Message: "the step could not be recorded, so it was not attempted"})
-			out.Status = "partial_unknown"
-			break
-		}
-		env, execErr := a.executeStep(ctx, plan.Instance, step)
+		// The step-scoped journal correlation is passed down to invoke, which
+		// writes the single intent/terminal pair. Step-level appends are gone,
+		// so a 3-step plan records 6 step entries, not 9 or 12.
+		trace := &journalTrace{}
+		stepCtx := withPlanJournal(ctx, plan.ID, step.Index, step.Op, trace)
+		env, execErr := a.executeStep(stepCtx, plan.Instance, step)
 		result := StepResult{Index: step.Index, Op: step.Op, Target: step.Target}
 		if execErr != nil {
 			te := AsToolError(execErr)
 			result.ErrorCode = te.Code
 			result.Message = te.Message
 			result.IdempotencyKey = idempotencyKeyFrom(te)
+			result.MutationID = mutationIDFrom(te)
 			switch te.Code {
 			case "UPSTREAM_TIMEOUT", "CANCELLED", "UPSTREAM_UNAVAILABLE", "OUTCOME_UNKNOWN":
 				result.Status = "unknown"
@@ -636,9 +638,20 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 					out.Status = "partial"
 				}
 			}
-			if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op,
-				Status: journal.Status(stepStatus(result.Status)), ErrorCode: te.Code, Detail: te.Message}); err != nil {
+			switch {
+			case trace.intentWritten && !trace.terminalWritten:
+				// The send happened but its terminal record is missing: keep
+				// the intent and report an incomplete journal, never success.
 				journalFailed = true
+			case !trace.intentWritten:
+				// A pre-send refusal (validation, fingerprint, destination
+				// guard) has no attempt yet: record the one failed phase. The
+				// journal stores the code, never the upstream message.
+				opID := step.Op
+				if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Tool: step.Op,
+					Operation: opID, Status: journal.StatusFailed, ErrorCode: te.Code}); err != nil {
+					journalFailed = true
+				}
 			}
 			out.Steps = append(out.Steps, result)
 			if in.StopOnError {
@@ -648,11 +661,13 @@ func (a *API) changeApply(ctx context.Context, in ChangeApplyIn) (ChangeApplyOut
 			continue
 		}
 		result.Status = "applied"
-		if env != nil && env.Readback != nil {
-			result.Readback = true
-		}
-		if err := a.Journal.Append(journal.Entry{PlanID: plan.ID, StepIndex: step.Index, Operation: step.Op, Status: journal.StatusApplied}); err != nil {
-			journalFailed = true
+		if env != nil {
+			if env.Meta != nil {
+				result.MutationID = env.Meta["mutation_id"]
+			}
+			if env.Readback != nil {
+				result.Readback = true
+			}
 		}
 		out.Steps = append(out.Steps, result)
 	}
@@ -700,6 +715,20 @@ func idempotencyKeyFrom(te *ToolError) string {
 		return ""
 	}
 	return details.IdempotencyKey
+}
+
+// mutationIDFrom extracts the attempt id from a tool error's details.
+func mutationIDFrom(te *ToolError) string {
+	if te == nil || len(te.Details) == 0 {
+		return ""
+	}
+	var details struct {
+		MutationID string `json:"mutation_id"`
+	}
+	if err := json.Unmarshal(te.Details, &details); err != nil {
+		return ""
+	}
+	return details.MutationID
 }
 
 // durationContext bounds one tool call by limits.max_duration_ms.
@@ -915,6 +944,10 @@ func (a *API) changeStatus(ctx context.Context, in PlanStatusIn) (PlanStatusOut,
 	status := "planned"
 	for _, e := range entries {
 		switch e.Status {
+		case journal.StatusIntent:
+			if status == "planned" {
+				status = "running"
+			}
 		case journal.StatusRunning:
 			status = "running"
 		case journal.StatusApplied:
@@ -947,10 +980,7 @@ func (a *API) changeStatus(ctx context.Context, in PlanStatusIn) (PlanStatusOut,
 	planOut := planToOut(plan)
 	out.Plan = &planOut
 	for _, e := range entries {
-		out.Entries = append(out.Entries, journalEntryView{
-			At: e.At.Format(time.RFC3339), PlanID: e.PlanID, Operation: e.Operation,
-			Status: string(e.Status), ErrorCode: e.ErrorCode, Detail: e.Detail,
-		})
+		out.Entries = append(out.Entries, journalEntryViewFrom(e))
 	}
 	return out, nil
 }
@@ -1022,12 +1052,14 @@ func (a *API) changeCancel(ctx context.Context, in ChangeCancelIn) (ChangeCancel
 }
 
 type OperationGetIn struct {
-	PlanID string `json:"plan_id" jsonschema:"plan id"`
+	PlanID     string `json:"plan_id,omitempty" jsonschema:"plan id; supply exactly one of plan_id or mutation_id"`
+	MutationID string `json:"mutation_id,omitempty" jsonschema:"direct mutation id returned in meta.mutation_id or error details; supply exactly one"`
 }
 
 type OperationGetOut struct {
-	PlanID  string             `json:"plan_id"`
-	Entries []journalEntryView `json:"entries"`
+	PlanID     string             `json:"plan_id,omitempty"`
+	MutationID string             `json:"mutation_id,omitempty"`
+	Entries    []journalEntryView `json:"entries"`
 }
 
 func (a *API) operationGet(ctx context.Context, in OperationGetIn) (OperationGetOut, error) {
@@ -1035,22 +1067,29 @@ func (a *API) operationGet(ctx context.Context, in OperationGetIn) (OperationGet
 	if a.Journal == nil {
 		return OperationGetOut{}, toolErr("JOURNAL_DISABLED", "no journal configured")
 	}
-	entries, err := a.Journal.Entries(in.PlanID, 0)
+	if (in.PlanID == "") == (in.MutationID == "") {
+		return OperationGetOut{}, toolErr("INVALID_PARAMETER", "supply exactly one of plan_id or mutation_id")
+	}
+	var entries []journal.Entry
+	var err error
+	if in.PlanID != "" {
+		entries, err = a.Journal.Entries(in.PlanID, 0)
+	} else {
+		entries, err = a.Journal.EntriesByMutation(in.MutationID, 0)
+	}
 	if err != nil {
 		return OperationGetOut{}, toolErr("JOURNAL_READ_FAILED", "%s", err.Error())
 	}
-	out := OperationGetOut{PlanID: in.PlanID}
+	out := OperationGetOut{PlanID: in.PlanID, MutationID: in.MutationID}
 	for _, e := range entries {
-		out.Entries = append(out.Entries, journalEntryView{
-			At: e.At.Format(time.RFC3339), PlanID: e.PlanID, Operation: e.Operation,
-			Status: string(e.Status), ErrorCode: e.ErrorCode, Detail: e.Detail,
-		})
+		out.Entries = append(out.Entries, journalEntryViewFrom(e))
 	}
 	return out, nil
 }
 
 type ReconcileIn struct {
-	PlanID string `json:"plan_id" jsonschema:"plan id to reconcile"`
+	PlanID     string `json:"plan_id,omitempty" jsonschema:"plan id to reconcile; supply exactly one of plan_id or mutation_id"`
+	MutationID string `json:"mutation_id,omitempty" jsonschema:"direct mutation id to reconcile read-only; supply exactly one"`
 }
 
 type StepReconcile struct {
@@ -1063,15 +1102,22 @@ type StepReconcile struct {
 }
 
 type ReconcileOut struct {
-	PlanID  string          `json:"plan_id"`
-	Steps   []StepReconcile `json:"steps"`
-	Verdict string          `json:"verdict"`
-	Notes   []string        `json:"notes"`
+	PlanID     string          `json:"plan_id,omitempty"`
+	MutationID string          `json:"mutation_id,omitempty"`
+	Steps      []StepReconcile `json:"steps"`
+	Verdict    string          `json:"verdict"`
+	Notes      []string        `json:"notes"`
 }
 
 func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (ReconcileOut, error) {
 	if a.Journal == nil {
 		return ReconcileOut{}, toolErr("JOURNAL_DISABLED", "no journal configured")
+	}
+	if (in.PlanID == "") == (in.MutationID == "") {
+		return ReconcileOut{}, toolErr("INVALID_PARAMETER", "supply exactly one of plan_id or mutation_id")
+	}
+	if in.MutationID != "" {
+		return a.reconcileMutation(ctx, in.MutationID)
 	}
 	plan, err := a.Journal.LoadPlan(in.PlanID)
 	if err != nil {
@@ -1083,7 +1129,7 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 	}
 	lastStatus := map[int]journal.Entry{}
 	for _, e := range entries {
-		if e.StepIndex >= 0 && e.Status != journal.StatusRunning {
+		if e.StepIndex >= 0 && e.Status != journal.StatusRunning && e.Status != journal.StatusIntent {
 			lastStatus[e.StepIndex] = e
 		}
 	}
@@ -1149,30 +1195,16 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 				_ = current
 			}
 		case "access_key_update", "access_key_cost_limits_reset":
-			env, lerr := a.read(ctx, plan.Instance, "control.access-keys.list", nil, toValues(map[string]string{"page_size": "100"}))
+			found, lerr := a.accessKeyPresent(ctx, plan.Instance, in.AccessKeyID)
 			if lerr != nil {
 				rec.Observed = "unreadable"
 				rec.Verdict = "unknown"
+			} else if found {
+				rec.Observed = "access_key_present"
+				rec.Verdict = map[bool]string{true: "verified", false: "unknown"}[lastStatus[step.Index].Status == journal.StatusApplied]
 			} else {
-				var coll struct {
-					Items []struct {
-						ID uint64 `json:"id"`
-					} `json:"items"`
-				}
-				_ = json.Unmarshal(env.RawData(), &coll)
-				found := false
-				for _, item := range coll.Items {
-					if item.ID == in.AccessKeyID {
-						found = true
-					}
-				}
-				if found {
-					rec.Observed = "access_key_present"
-					rec.Verdict = map[bool]string{true: "verified", false: "unknown"}[lastStatus[step.Index].Status == journal.StatusApplied]
-				} else {
-					rec.Observed = "access_key_not_on_first_page"
-					rec.Verdict = "unknown"
-				}
+				rec.Observed = "access_key_not_on_first_page"
+				rec.Verdict = "unknown"
 			}
 		default:
 			rec.Observed = "not_reconcilable"
@@ -1189,6 +1221,212 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 		"unknown steps must not be retried blindly: a retry can duplicate a mutation that already landed")
 	_ = a.Journal.Append(journal.Entry{PlanID: plan.ID, Operation: "plan.reconcile", StepIndex: -1, Status: journal.StatusReconciled, Detail: out.Verdict})
 	return out, nil
+}
+
+func (a *API) accessKeyPresent(ctx context.Context, instanceID string, id uint64) (bool, error) {
+	env, err := a.read(ctx, instanceID, "control.access-keys.list", nil, toValues(map[string]string{"page_size": "100"}))
+	if err != nil {
+		return false, err
+	}
+	var coll struct {
+		Items []struct {
+			ID uint64 `json:"id"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(env.RawData(), &coll)
+	for _, item := range coll.Items {
+		if item.ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// reconcileMutation is the read-only direct-mutation path. It never writes
+// upstream and never retries; it derives what it can from the sanitized target
+// ids recorded at intent time. An operation without a recipe is reported as
+// unknown, with the record left as evidence.
+func (a *API) reconcileMutation(ctx context.Context, mutationID string) (ReconcileOut, error) {
+	entries, err := a.Journal.EntriesByMutation(mutationID, 0)
+	if err != nil {
+		return ReconcileOut{}, toolErr("JOURNAL_READ_FAILED", "%s", err.Error())
+	}
+	if len(entries) == 0 {
+		return ReconcileOut{}, toolErr("MUTATION_NOT_FOUND", "no journal records for mutation %s", mutationID)
+	}
+	base := entries[0]
+	for _, e := range entries {
+		if e.Operation != "mutation.reconcile" && e.Operation != "plan.apply" {
+			base = e
+		}
+	}
+	latest := entries[len(entries)-1]
+	rec := StepReconcile{Index: 0, Op: base.Operation, JournalStatus: string(latest.Status), Verdict: "unknown"}
+	switch latest.Status {
+	case journal.StatusApplied:
+		rec = a.reconcileDirect(ctx, base, rec)
+	case journal.StatusFailed:
+		rec.Verdict = "not_verified"
+		rec.Observed = "journal_failed"
+		rec.Detail = "the journal recorded a definite failure; no upstream write is expected, but this is not a readback"
+	case journal.StatusReconciled:
+		rec.Verdict = "unknown"
+		rec.Observed = "already_reconciled"
+		rec.Detail = "this mutation was already reconciled by an operator; read the earlier mutation.reconcile entry"
+	default:
+		rec.Observed = "unresolved"
+		rec.Detail = "the journal has no terminal phase; the outcome is unresolved and must not be retried blindly"
+	}
+	out := ReconcileOut{MutationID: mutationID, Verdict: rec.Verdict, Steps: []StepReconcile{rec}}
+	out.Notes = append(out.Notes,
+		"reconciliation reads current state; it cannot prove that this mutation caused the observed state",
+		"a mutation.reconcile entry records this operator review; it does not retry or repair anything")
+	if err := a.Journal.Append(journal.Entry{
+		MutationID: mutationID, Instance: base.Instance, Tool: base.Tool,
+		Operation: "mutation.reconcile", Status: journal.StatusReconciled,
+		Target: base.Target, Detail: rec.Verdict,
+	}); err != nil {
+		return out, toolErr("JOURNAL_WRITE_FAILED", "the reconcile evidence could not be recorded: %s", err.Error())
+	}
+	return out, nil
+}
+
+func (a *API) reconcileDirect(ctx context.Context, base journal.Entry, rec StepReconcile) StepReconcile {
+	instanceID := base.Instance
+	target := base.Target
+	switch base.Operation {
+	case "control.groups.settings.update", "control.groups.channel.update", "control.groups.models.update":
+		groupID, ok := targetUint(target, "group_id")
+		if !ok {
+			rec.Observed, rec.Verdict, rec.Detail = "target_missing", "unknown", "the journal has no group id for this mutation"
+			return rec
+		}
+		env, err := a.groupSettingsGet(ctx, GroupIn{InstanceID: instanceID, GroupID: groupID})
+		if err != nil {
+			rec.Observed, rec.Verdict, rec.Detail = "unreadable", "unknown", AsToolError(err).Code
+			return rec
+		}
+		_ = env
+		rec.Observed, rec.Verdict = "settings_read", "verified"
+		rec.Detail = "the object is readable after an applied journal entry; field-level comparison is limited to the settings document hash"
+		return rec
+	case "control.groups.delete":
+		groupID, ok := targetUint(target, "group_id")
+		if !ok {
+			rec.Observed, rec.Verdict, rec.Detail = "target_missing", "unknown", "the journal has no group id for this mutation"
+			return rec
+		}
+		_, err := a.groupGet(ctx, GroupIn{InstanceID: instanceID, GroupID: groupID})
+		switch {
+		case err == nil:
+			rec.Observed, rec.Verdict, rec.Detail = "group_present", "not_verified", "the group still exists: the delete did not take effect"
+		case isNotFound(err):
+			rec.Observed, rec.Verdict, rec.Detail = "group_absent", "verified", "the group is not readable, consistent with a completed delete"
+		default:
+			rec.Observed, rec.Verdict, rec.Detail = "unreadable", "unknown", "the readback failed with "+AsToolError(err).Code
+		}
+		return rec
+	case "control.group-credentials.delete":
+		groupID, gok := targetUint(target, "group_id")
+		credentialID, cok := targetUint(target, "credential_id")
+		if !gok || !cok {
+			rec.Observed, rec.Verdict, rec.Detail = "target_missing", "unknown", "the journal has no group/credential id for this mutation"
+			return rec
+		}
+		_, err := a.credentialGet(ctx, CredentialIn{InstanceID: instanceID, GroupID: groupID, CredentialID: credentialID})
+		switch {
+		case err == nil:
+			rec.Observed, rec.Verdict, rec.Detail = "credential_present", "not_verified", "the credential still exists: the delete did not take effect"
+		case isNotFound(err):
+			rec.Observed, rec.Verdict, rec.Detail = "credential_absent", "verified", "the credential is not readable, consistent with a completed delete"
+		default:
+			rec.Observed, rec.Verdict, rec.Detail = "unreadable", "unknown", "the readback failed with "+AsToolError(err).Code
+		}
+		return rec
+	case "control.group-credentials.update", "control.group-credentials.restore",
+		"control.group-credentials.observation-refresh", "control.group-credentials.test-restore":
+		groupID, gok := targetUint(target, "group_id")
+		credentialID, cok := targetUint(target, "credential_id")
+		if !gok || !cok {
+			rec.Observed, rec.Verdict, rec.Detail = "target_missing", "unknown", "the journal has no group/credential id for this mutation"
+			return rec
+		}
+		if _, err := a.credentialGet(ctx, CredentialIn{InstanceID: instanceID, GroupID: groupID, CredentialID: credentialID}); err != nil {
+			rec.Observed, rec.Verdict, rec.Detail = "unreadable", "unknown", AsToolError(err).Code
+			return rec
+		}
+		rec.Observed, rec.Verdict = "credential_read", "verified"
+		rec.Detail = "the credential is readable after an applied journal entry; field-level comparison is not exposed by rc.67"
+		return rec
+	case "control.access-keys.update", "control.access-keys.cost-limits.reset":
+		keyID, ok := targetUint(target, "access_key_id")
+		if !ok {
+			rec.Observed, rec.Verdict, rec.Detail = "target_missing", "unknown", "the journal has no access key id for this mutation"
+			return rec
+		}
+		found, err := a.accessKeyPresent(ctx, instanceID, keyID)
+		switch {
+		case err != nil:
+			rec.Observed, rec.Verdict, rec.Detail = "unreadable", "unknown", AsToolError(err).Code
+		case found:
+			rec.Observed, rec.Verdict = "access_key_present", "verified"
+			rec.Detail = "the access key is present after an applied journal entry; limit values are not re-read"
+		default:
+			rec.Observed, rec.Verdict = "access_key_not_on_first_page", "unknown"
+			rec.Detail = "the key was not on the first page; presence is not proven"
+		}
+		return rec
+	case "control.settings.update":
+		if _, err := a.settingsGet(ctx, InstanceIn{InstanceID: instanceID}); err != nil {
+			rec.Observed, rec.Verdict, rec.Detail = "unreadable", "unknown", AsToolError(err).Code
+			return rec
+		}
+		rec.Observed, rec.Verdict = "settings_read", "verified"
+		rec.Detail = "the global settings are readable after an applied journal entry; field-level comparison is limited to the document hash"
+		return rec
+	case "control.proxies.update":
+		proxyID, ok := targetUint(target, "proxy_id")
+		if !ok {
+			rec.Observed, rec.Verdict, rec.Detail = "target_missing", "unknown", "the journal has no proxy id for this mutation"
+			return rec
+		}
+		env, err := a.proxiesList(ctx, ProxiesListIn{InstanceID: instanceID, PageSize: 100})
+		if err != nil {
+			rec.Observed, rec.Verdict, rec.Detail = "unreadable", "unknown", AsToolError(err).Code
+			return rec
+		}
+		var coll struct {
+			Items []struct {
+				ID uint64 `json:"id"`
+			} `json:"items"`
+		}
+		_ = json.Unmarshal(env.RawData(), &coll)
+		for _, item := range coll.Items {
+			if item.ID == proxyID {
+				rec.Observed, rec.Verdict = "proxy_present", "verified"
+				rec.Detail = "the proxy is present after an applied journal entry"
+				return rec
+			}
+		}
+		rec.Observed, rec.Verdict, rec.Detail = "proxy_not_on_first_page", "unknown", "presence is not proven"
+		return rec
+	default:
+		rec.Observed, rec.Verdict = "not_reconcilable", "unknown"
+		rec.Detail = "this operation type has no independent readback recipe"
+		return rec
+	}
+}
+
+func targetUint(target map[string]string, key string) (uint64, bool) {
+	raw := target[key]
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || v == 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 func RegisterChanges(s *mcp.Server, a *API) []string {

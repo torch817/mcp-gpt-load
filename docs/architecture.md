@@ -8,7 +8,7 @@ cmd/gpt-load-mcp
 internal/tools  ── typed MCP tools, resources, prompts
         │
         ├── internal/contracts   route → tool binding, internal-only reasons
-        ├── internal/compat      pinned rc.67 route table, version classification
+        ├── internal/compat      rc.67 table + rc.68 audit entry, version classification
         ├── internal/policy      roles, capabilities, destination policy
         ├── internal/analytics   usage math, reports
         ├── internal/operations  change sets, journal, reconciliation (internal/tools + journal)
@@ -32,16 +32,22 @@ internal/tools  ── typed MCP tools, resources, prompts
    policy before anything is sent.
 4. `client.Do` builds the path from the template, clamps pagination, validates the
    Idempotency-Key only where documented, sends the request with a Bearer token, and
-   decodes the rc.67 envelope.
-5. Read operations may retry twice on 5xx/transport errors; mutations are sent once.
-6. The envelope carries the exact upstream bytes (`dataRaw`) plus a `json.Number`-safe
+   decodes the upstream envelope. A secret download route may answer with the export
+   document instead; that raw body is accepted only for a secret operation on HTTP 200.
+5. For an actual mutation, `invoke` appends a durable `intent` after every local gate and
+   immediately before `client.Do`, then exactly one terminal phase (`applied`/`failed`/
+   `unknown`). Reads and readbacks are not journaled. A failed intent blocks the send; a
+   failed terminal write is `OUTCOME_UNKNOWN`, never success.
+6. Read operations may retry twice on 5xx/transport errors; mutations are sent once.
+7. The envelope carries the exact upstream bytes (`dataRaw`) plus a `json.Number`-safe
    protocol value, so large nano-USD integers never pass through `float64`.
-7. Typed handlers decode `dataRaw` for analytics, fingerprints and readback.
+8. Typed handlers decode `dataRaw` for analytics, fingerprints and readback.
 
 ## Why a single envelope
 
-Every tool returns `Envelope` rather than a bespoke response type. The reason is
-honesty and stability:
+84 of the 115 tools return `Envelope`; the other 31 return task-specific output (health,
+change sets, usage reports, introspection, routing, artifacts, the journal, diff/export).
+For the envelope families the reason is honesty and stability:
 
 * the fields that matter for trust (`operation`, `effect`, `observed_at`,
   `upstream_version`, `pagination`, `completeness`, `readback`, `artifact`) are always
@@ -55,13 +61,22 @@ The trade-off is a permissive `data` schema. `docs/compatibility.md` states whic
 upstream DTO the data follows, and typed tools (`usage`, `route_inspect`, `capabilities`,
 `health`, `change sets`, `diff`) expose fully typed output.
 
+The envelope deliberately has no `report` member. An earlier dead field cost 84 copies of
+the 8.6 KB analytics schema in every `tools/list`; the only structured report lives on
+`UsageReportOut`, where it is populated and required. `internal/tools/schema_budget_test.go`
+guards the measured ~272.0 KB frame and the 115-name contract.
+
 ## State
 
 * **Journal** (`state_dir`): append-only JSONL of local intent + plan files. Ids,
-  statuses, hashes, stable error codes and typed step bodies; never a credential.
-  Bounded by `journal.*`: settled plans are retired after expiry + retention, plan
-  admission is capped (fails closed), and the journal compacts at its byte cap while
-  keeping in-flight evidence. Corrupt state is an error, not a skipped record.
+  statuses, hashes, stable error codes, sanitized target ids, artifact ids/hashes and
+  typed step bodies; never a credential, body, header or upstream message. Every direct
+  mutation carrier writes intent before send and one terminal phase; plan steps are
+  correlated through the same `invoke` boundary. Bounded by `journal.*`: settled plans
+  are retired after expiry + retention, plan admission is capped (fails closed), and the
+  journal compacts at its byte cap while keeping in-flight plans and unresolved direct
+  mutations. Legacy v1 entries stay strict; v2 entries are additive and tolerate unknown
+  fields. Corrupt state — including an unknown status — is an error, not a skipped record.
 * **Artifacts** (`artifacts.root`): secret payloads, reports, snapshots. `0700`/
   `0600`, TTL, size cap, checksum, no symlinks, CLI-only reads.
 * Everything else is derived at call time from GPT Load. There is no analytics database
@@ -73,7 +88,7 @@ upstream DTO the data follows, and typed tools (`usage`, `route_inspect`, `capab
 preview → plan file (typed steps, expected-before fingerprints, expiry, irreversible flags)
         → operator approval (CLI) or policy delegation
         → atomic admission (one apply per plan; a cancel racing an apply is serialised)
-        → apply (sequential, per-step journal, partial/unknown states)
+        → apply (sequential, one intent + one terminal entry per step via invoke)
         → reconcile (re-read affected resources, verified / not verified / unknown)
 ```
 

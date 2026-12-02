@@ -214,3 +214,14 @@ func Composed() map[string]string {
 	}
 	return out
 }
+
+// ToolForOperation returns one MCP tool name bound to an upstream operation, or
+// "" when the operation is internal-only. It is used for journal correlation,
+// where the first binding is enough (mutations are 1:1 in practice); it is not
+// an authorization surface.
+func ToolForOperation(opID string) string {
+	if names := bindings[opID]; len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}

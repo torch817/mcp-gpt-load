@@ -450,25 +450,27 @@ func (a *API) secretCall(ctx context.Context, instanceID, opID string, params ma
 	if a.Artifacts == nil {
 		return Envelope{}, toolErr("ARTIFACTS_DISABLED", "secret operations need an artifact root; set artifacts.root in the config")
 	}
-	inst, env, err := a.invoke(ctx, instanceID, opID, params, nil, nil, "")
+	_, env, err := a.invokeWithPost(ctx, instanceID, opID, params, nil, nil, "", func(env *Envelope) (string, string, error) {
+		meta, perr := a.Artifacts.Put(artifacts.KindSecret, env.RawData(), artifacts.Meta{
+			Operation:   opID,
+			Instance:    env.InstanceID,
+			Source:      note,
+			ContentType: "application/json",
+			Redacted:    false,
+			Note:        "secret payload; readable only with the local CLI",
+		})
+		if perr != nil {
+			return "", "", toolErr("ARTIFACT_WRITE_FAILED", "%s", perr.Error())
+		}
+		env.Artifact = &meta
+		env.SetData(nil)
+		env.Warnings = append(env.Warnings,
+			"the secret is stored in a local owner-only artifact and is intentionally not returned to the model; the operator reads it with: gpt-load-mcp artifact get "+meta.ID)
+		return meta.SHA256, meta.ID, nil
+	})
 	if err != nil {
 		return Envelope{}, err
 	}
-	meta, err := a.Artifacts.Put(artifacts.KindSecret, env.RawData(), artifacts.Meta{
-		Operation:   opID,
-		Instance:    inst.ID,
-		Source:      note,
-		ContentType: "application/json",
-		Redacted:    false,
-		Note:        "secret payload; readable only with the local CLI",
-	})
-	if err != nil {
-		return Envelope{}, toolErr("ARTIFACT_WRITE_FAILED", "%s", err.Error())
-	}
-	env.Artifact = &meta
-	env.SetData(nil)
-	env.Warnings = append(env.Warnings,
-		"the secret is stored in a local owner-only artifact and is intentionally not returned to the model; the operator reads it with: gpt-load-mcp artifact get "+meta.ID)
 	return *env, nil
 }
 

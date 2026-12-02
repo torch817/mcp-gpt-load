@@ -19,7 +19,6 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/torch817/mcp-gpt-load/internal/analytics"
 	"github.com/torch817/mcp-gpt-load/internal/artifacts"
 	"github.com/torch817/mcp-gpt-load/internal/client"
 	"github.com/torch817/mcp-gpt-load/internal/compat"
@@ -81,6 +80,11 @@ type Completeness struct {
 }
 
 // Envelope is the common result of every tool.
+//
+// Report is deliberately absent: the only structured analytics document is
+// UsageReportOut.Report, which is actually populated. An earlier dead
+// Envelope.Report field cost 84 copies of the 8.6 KB analytics.Report schema in
+// every tools/list (721 KB of discovery traffic) while never being assigned.
 type Envelope struct {
 	InstanceID      string            `json:"instance_id"`
 	Operation       string            `json:"operation"`
@@ -95,7 +99,6 @@ type Envelope struct {
 	Warnings        []string          `json:"warnings,omitempty"`
 	Readback        any               `json:"readback,omitempty"`
 	Artifact        *artifacts.Meta   `json:"artifact,omitempty"`
-	Report          *analytics.Report `json:"report,omitempty"`
 	Computed        any               `json:"computed,omitempty"`
 	Meta            map[string]string `json:"meta,omitempty"`
 
@@ -282,6 +285,16 @@ func (a *API) newEnvelope(inst *instances.Instance, op compat.Operation, resp *c
 
 // invoke executes one upstream operation with policy and version gates.
 func (a *API) invoke(ctx context.Context, instanceID, opID string, params map[string]string, query url.Values, body any, idemKey string) (*instances.Instance, *Envelope, error) {
+	return a.invokeWithPost(ctx, instanceID, opID, params, query, body, idemKey, nil)
+}
+
+// invokeWithPost is the single mutation boundary. It writes a durable intent
+// immediately before the request is sent, then exactly one terminal phase
+// (applied/failed/unknown). Reads and readbacks take the same path but are not
+// journaled. postSend lets a secret carrier store its artifact before the
+// applied entry, so the journal records the artifact id/sha256 rather than
+// secret bytes.
+func (a *API) invokeWithPost(ctx context.Context, instanceID, opID string, params map[string]string, query url.Values, body any, idemKey string, post postSend) (*instances.Instance, *Envelope, error) {
 	inst, op, packed, err := a.prepare(ctx, instanceID, opID)
 	if err != nil {
 		return nil, nil, err
@@ -293,14 +306,50 @@ func (a *API) invoke(ctx context.Context, instanceID, opID string, params map[st
 		query = url.Values{}
 	}
 	a.clampQuery(query)
+	base, mid, jerr := a.beginMutation(ctx, inst, op, params, idemKey, nil)
+	if jerr != nil {
+		return nil, nil, journalIntentFailure(op, mid, jerr)
+	}
 	resp, err := inst.Client.Do(ctx, client.Call{Op: op, Params: params, Query: query, Body: body, IdempotencyKey: idemKey, NoRetry: op.Probe()})
 	if err != nil {
-		return nil, nil, a.writeFailure(op, idemKey, err)
+		status, code, may := mutationFailurePhase(op, err)
+		if base.MutationID != "" {
+			if terr := a.finishMutation(ctx, base, status, code, "", "", may); terr != nil {
+				return nil, nil, journalTerminalFailure(op, mid, may, terr)
+			}
+		}
+		return nil, nil, attachMutationID(a.writeFailure(op, idemKey, err), mid, may)
 	}
-	return inst, a.newEnvelope(inst, op, resp, packed), nil
+	env := a.newEnvelope(inst, op, resp, packed)
+	if mid != "" {
+		env.Meta = mergeMeta(env.Meta, map[string]string{"mutation_id": mid})
+	}
+	resultHash, artifactID := "", ""
+	if post != nil {
+		resultHash, artifactID, err = post(env)
+		if err != nil {
+			code := AsToolError(err).Code
+			if base.MutationID != "" {
+				if terr := a.finishMutation(ctx, base, journal.StatusFailed, code, "", artifactID, true); terr != nil {
+					return nil, nil, journalTerminalFailure(op, mid, true, terr)
+				}
+			}
+			return nil, nil, attachMutationID(err, mid, true)
+		}
+	}
+	if base.MutationID != "" {
+		if resultHash == "" {
+			resultHash = hashBytes(resp.Data)
+		}
+		if terr := a.finishMutation(ctx, base, journal.StatusApplied, "", resultHash, artifactID, false); terr != nil {
+			return nil, nil, journalTerminalFailure(op, mid, true, terr)
+		}
+	}
+	return inst, env, nil
 }
 
 // invokeMultipart executes one multipart upload (credential stage imports).
+// The journal stores file names, sizes and sha256s only, never file bytes.
 func (a *API) invokeMultipart(ctx context.Context, instanceID, opID string, mp *client.Multipart) (*Envelope, error) {
 	inst, op, packed, err := a.prepare(ctx, instanceID, opID)
 	if err != nil {
@@ -309,11 +358,32 @@ func (a *API) invokeMultipart(ctx context.Context, instanceID, opID string, mp *
 	if err := a.guardMultipartTargets(ctx, inst.ID, mp); err != nil {
 		return nil, err
 	}
+	var params map[string]string
+	if mp != nil {
+		params = sanitizedTarget(op, mp.Fields)
+	}
+	base, mid, jerr := a.beginMutation(ctx, inst, op, params, "", multipartFileRefs(mp))
+	if jerr != nil {
+		return nil, journalIntentFailure(op, mid, jerr)
+	}
 	resp, err := inst.Client.Do(ctx, client.Call{Op: op, Multipart: mp, NoRetry: true})
 	if err != nil {
-		return nil, a.writeFailure(op, "", err)
+		status, code, may := mutationFailurePhase(op, err)
+		if base.MutationID != "" {
+			if terr := a.finishMutation(ctx, base, status, code, "", "", may); terr != nil {
+				return nil, journalTerminalFailure(op, mid, may, terr)
+			}
+		}
+		return nil, attachMutationID(a.writeFailure(op, "", err), mid, may)
 	}
-	return a.newEnvelope(inst, op, resp, packed), nil
+	env := a.newEnvelope(inst, op, resp, packed)
+	if mid != "" {
+		env.Meta = mergeMeta(env.Meta, map[string]string{"mutation_id": mid})
+		if terr := a.finishMutation(ctx, base, journal.StatusApplied, "", hashBytes(resp.Data), "", false); terr != nil {
+			return nil, journalTerminalFailure(op, mid, true, terr)
+		}
+	}
+	return env, nil
 }
 
 // writeFailure normalizes a failed write that may still have committed

@@ -66,6 +66,7 @@ type Proxy struct {
 }
 
 type recorded struct {
+	At     time.Time
 	Method string
 	Path   string
 	Query  string
@@ -179,6 +180,7 @@ func (s *Server) Seed() *Server {
 }
 
 type Record struct {
+	At     time.Time
 	Method string
 	Path   string
 	Query  string
@@ -190,7 +192,7 @@ func (s *Server) Recorded() []Record {
 	defer s.mu.Unlock()
 	out := make([]Record, len(s.Requests))
 	for i, r := range s.Requests {
-		out[i] = Record{Method: r.Method, Path: r.Path, Query: r.Query}
+		out[i] = Record{At: r.At, Method: r.Method, Path: r.Path, Query: r.Query}
 	}
 	return out
 }
@@ -217,7 +219,7 @@ func (s *Server) GroupPriority(id uint64) (int32, bool) {
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	body := readBody(r)
 	s.mu.Lock()
-	s.Requests = append(s.Requests, recorded{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Body: body, Idem: r.Header.Get("Idempotency-Key"), Auth: r.Header.Get("Authorization")})
+	s.Requests = append(s.Requests, recorded{At: time.Now().UTC(), Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Body: body, Idem: r.Header.Get("Idempotency-Key"), Auth: r.Header.Get("Authorization")})
 	s.mu.Unlock()
 
 	if r.URL.Path == "/health" {
@@ -379,6 +381,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 		writeData(w, map[string]any{"items": items, "total": len(items), "page": 1, "page_size": 100})
 	case path == "/model-prices/sources" && r.Method == "GET":
 		writeData(w, map[string]any{"items": []any{map[string]any{"id": "models.dev"}}})
+	case path == "/model-prices/sync" && r.Method == "POST":
+		writeData(w, map[string]any{"ok": true, "synced": true})
 	case strings.HasPrefix(path, "/model-prices/"):
 		s.handlePrice(w, r, path, body)
 	case path == "/proxies" && r.Method == "GET":

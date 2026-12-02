@@ -119,11 +119,10 @@ func (a *API) accessKeyCreate(ctx context.Context, in AccessKeyCreateIn) (Envelo
 	if err != nil {
 		return Envelope{}, err
 	}
-	env, err := a.invokeEnvelope(ctx, in.InstanceID, op.ID, nil, body, key)
+	_, env, err := a.invokeWithPost(ctx, in.InstanceID, op.ID, nil, nil, body, key, func(env *Envelope) (string, string, error) {
+		return a.handOffReturnedKey(env, op.ID, "access key creation")
+	})
 	if err != nil {
-		return Envelope{}, err
-	}
-	if err := a.handOffReturnedKey(env, op.ID, "access key creation"); err != nil {
 		return Envelope{}, err
 	}
 	return *env, nil
@@ -283,11 +282,10 @@ func (a *API) accessKeyRotate(ctx context.Context, in AccessKeyRotateIn) (Envelo
 	if err != nil {
 		return Envelope{}, err
 	}
-	env, err := a.invokeEnvelope(ctx, in.InstanceID, op.ID, p, map[string]any{}, key)
+	_, env, err := a.invokeWithPost(ctx, in.InstanceID, op.ID, p, nil, map[string]any{}, key, func(env *Envelope) (string, string, error) {
+		return a.handOffReturnedKey(env, op.ID, "access key rotation")
+	})
 	if err != nil {
-		return Envelope{}, err
-	}
-	if err := a.handOffReturnedKey(env, op.ID, "access key rotation"); err != nil {
 		return Envelope{}, err
 	}
 	env.Warnings = append(env.Warnings, "every client using the previous key is disconnected until it receives the new value")
@@ -304,11 +302,10 @@ func (a *API) accessKeyReveal(ctx context.Context, in AccessKeyIDIn) (Envelope, 
 	if err != nil {
 		return Envelope{}, err
 	}
-	env, err := a.invokeEnvelope(ctx, in.InstanceID, "control.access-keys.reveal", p, nil, "")
+	_, env, err := a.invokeWithPost(ctx, in.InstanceID, "control.access-keys.reveal", p, nil, nil, "", func(env *Envelope) (string, string, error) {
+		return a.handOffReturnedKey(env, "control.access-keys.reveal", "access key reveal")
+	})
 	if err != nil {
-		return Envelope{}, err
-	}
-	if err := a.handOffReturnedKey(env, "control.access-keys.reveal", "access key reveal"); err != nil {
 		return Envelope{}, err
 	}
 	return *env, nil
@@ -358,26 +355,29 @@ func accessKeyParam(id uint64) (map[string]string, error) {
 }
 
 // handOffReturnedKey moves a one-time secret out of the model-visible response.
-func (a *API) handOffReturnedKey(env *Envelope, opID, note string) error {
+// It is a post-send hook: the invoke boundary runs it before writing the
+// applied journal phase, so the journal records the artifact id/sha256 and
+// never a hash of the raw secret response.
+func (a *API) handOffReturnedKey(env *Envelope, opID, note string) (string, string, error) {
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(env.RawData(), &payload); err != nil {
-		return toolErr("RESPONSE_SHAPE", "secret response is not a JSON object")
+		return "", "", toolErr("RESPONSE_SHAPE", "secret response is not a JSON object")
 	}
 	rawKey, hasKey := payload["key"]
 	if !hasKey {
-		return nil
+		return hashBytes(env.RawData()), "", nil
 	}
 	var secret string
 	_ = json.Unmarshal(rawKey, &secret)
 	if a.Artifacts == nil {
-		return toolErr("ARTIFACTS_DISABLED", "the upstream returned a one-time secret but no artifact root is configured; refusing to drop it silently")
+		return "", "", toolErr("ARTIFACTS_DISABLED", "the upstream returned a one-time secret but no artifact root is configured; refusing to drop it silently")
 	}
 	meta, err := a.Artifacts.Put(artifacts.KindSecret, env.RawData(), artifacts.Meta{
 		Operation: opID, Instance: env.InstanceID, Source: note,
 		ContentType: "application/json", Note: "one-time access key secret",
 	})
 	if err != nil {
-		return toolErr("ARTIFACT_WRITE_FAILED", "%s", err.Error())
+		return "", "", toolErr("ARTIFACT_WRITE_FAILED", "%s", err.Error())
 	}
 	delete(payload, "key")
 	env.SetData(mustJSON(payload))
@@ -392,7 +392,7 @@ func (a *API) handOffReturnedKey(env *Envelope, opID, note string) error {
 	env.Meta = mergeMeta(env.Meta, map[string]string{"masked_key": masked})
 	env.Warnings = append(env.Warnings,
 		"the one-time key was written to an operator-only artifact; retrieve it with: gpt-load-mcp artifact get "+meta.ID)
-	return nil
+	return meta.SHA256, meta.ID, nil
 }
 
 func mergeMeta(base, extra map[string]string) map[string]string {

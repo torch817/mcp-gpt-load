@@ -25,6 +25,10 @@ type harness struct {
 }
 
 func newHarness(t *testing.T, role config.Role, allowUnapproved bool) *harness {
+	return newHarnessWithJournal(t, role, allowUnapproved, nil)
+}
+
+func newHarnessWithJournal(t *testing.T, role config.Role, allowUnapproved bool, mutateJournal func(*journal.Options)) *harness {
 	t.Helper()
 	fake := fakeapi.New().Seed()
 	t.Cleanup(fake.Close)
@@ -57,7 +61,11 @@ func newHarness(t *testing.T, role config.Role, allowUnapproved bool) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jr, err := journal.Open(stateDir)
+	jopts := journal.Options{Dir: stateDir}
+	if mutateJournal != nil {
+		mutateJournal(&jopts)
+	}
+	jr, err := journal.OpenWithOptions(jopts)
 	if err != nil {
 		t.Fatal(err)
 	}

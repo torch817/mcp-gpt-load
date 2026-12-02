@@ -94,20 +94,22 @@ func (a *API) proxyReveal(ctx context.Context, in ProxyIDIn) (Envelope, error) {
 	if a.Artifacts == nil {
 		return Envelope{}, toolErr("ARTIFACTS_DISABLED", "proxy reveal needs an artifact root")
 	}
-	inst, env, err := a.invoke(ctx, in.InstanceID, "control.proxies.reveal", p, nil, nil, "")
+	_, env, err := a.invokeWithPost(ctx, in.InstanceID, "control.proxies.reveal", p, nil, nil, "", func(env *Envelope) (string, string, error) {
+		meta, perr := a.Artifacts.Put(artifacts.KindSecret, env.RawData(), artifacts.Meta{
+			Operation: "control.proxies.reveal", Instance: env.InstanceID, Source: "proxy reveal",
+			ContentType: "application/json", Note: "proxy URL with credentials",
+		})
+		if perr != nil {
+			return "", "", toolErr("ARTIFACT_WRITE_FAILED", "%s", perr.Error())
+		}
+		env.Artifact = &meta
+		env.SetData(mustJSON(map[string]any{"proxy_id": in.ProxyID, "redacted": true}))
+		env.Warnings = append(env.Warnings, "proxy credentials are stored in an operator-only artifact")
+		return meta.SHA256, meta.ID, nil
+	})
 	if err != nil {
 		return Envelope{}, err
 	}
-	meta, err := a.Artifacts.Put(artifacts.KindSecret, env.RawData(), artifacts.Meta{
-		Operation: "control.proxies.reveal", Instance: inst.ID, Source: "proxy reveal",
-		ContentType: "application/json", Note: "proxy URL with credentials",
-	})
-	if err != nil {
-		return Envelope{}, toolErr("ARTIFACT_WRITE_FAILED", "%s", err.Error())
-	}
-	env.Artifact = &meta
-	env.SetData(mustJSON(map[string]any{"proxy_id": in.ProxyID, "redacted": true}))
-	env.Warnings = append(env.Warnings, "proxy credentials are stored in an operator-only artifact")
 	return *env, nil
 }
 

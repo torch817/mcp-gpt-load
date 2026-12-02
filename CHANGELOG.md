@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+* Compatibility: accept GPT Load `2.0.0-rc.68` as a second audited release
+  (`eed3d7cb…`, 2026-11-27) alongside the transcribed rc.67 table. The control route
+  table is byte-identical at both commits (93 routes), so this is an audit entry, not a
+  range: `2.0.0-rc.69` remains `unknown` and blocks writes/probes/secrets. `header_rules.default`
+  is forwarded verbatim (top-level allowlist) and covered by a contract test.
+* Tool discovery: remove the never-assigned `Envelope.report` field. Removing only that
+  field measured 270,648 bytes (down from 993,159); additive journal output fields
+  (`mutation_id`, reconcile identifiers) bring the final measured per-tool total to
+  272,049 bytes (−72.6%). `usage_report.report` stays required and populated, every tool
+  keeps its output schema, and the 115 names are unchanged. `schema_budget_test.go`
+  enforces ≤300,000 bytes total, ≤3,000 bytes per envelope output schema and ≤10,000 bytes
+  per usage schema.
+* Journal: direct mutations are now journaled through one shared `invoke` boundary —
+  durable fsynced `intent` before send, exactly one `applied`/`failed`/`unknown`
+  terminal phase, fail-closed when the intent cannot be written, `OUTCOME_UNKNOWN` (never
+  success) when the terminal write fails. Reads/readbacks are not journaled. The mutation
+  id is returned in `meta.mutation_id`/error details; `operation_get` and the read-only
+  `operation_reconcile` accept it and use sanitized target ids. Plan steps correlate
+  through the same boundary (3 steps = 6 step entries + 2 `plan.apply`), compaction pins
+  open intents, and v1 journals stay readable while new v2 entries are additive.
+* Secrets: all six secret-scope operations are covered by the packaged-binary fixture
+  under `secret-operator` (115/115), including raw download responses, with `0600`
+  artifacts in a `0700` root and no secret in data, journal or stderr. Admin remains
+  denied. The host role is not changed by this repository.
+* Docs: README (EN/RU), security, compatibility, architecture, coverage and the portable
+  skill state the measured budget, the journal contract and the rc.68 audit.
 * `gptload_group_delete` now checks the configured role before the confirmation read.
   An under-privileged caller gets `ROLE_DENIED` with zero upstream requests instead of a
   misleading `CONFIRMATION_MISMATCH` after a wasted `GET`; `admin` with a wrong

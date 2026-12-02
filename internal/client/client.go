@@ -233,7 +233,8 @@ func (c *Client) Do(ctx context.Context, call Call) (*Response, error) {
 			}
 		}
 		attempts++
-		resp, err := c.once(ctx, u.String(), call.Op.Method, bodyBytes, contentType, key)
+		allowRawSecret := call.Op.Secret() && (strings.HasSuffix(call.Op.Path, "/download") || strings.HasSuffix(call.Op.Path, "/download-all"))
+		resp, err := c.once(ctx, u.String(), call.Op.Method, bodyBytes, contentType, key, allowRawSecret)
 		if err == nil {
 			resp.Idempotency = key
 			resp.Attempts = attempts
@@ -247,7 +248,7 @@ func (c *Client) Do(ctx context.Context, call Call) (*Response, error) {
 	return nil, lastErr
 }
 
-func (c *Client) once(ctx context.Context, target, method string, body []byte, contentType, idemKey string) (*Response, error) {
+func (c *Client) once(ctx context.Context, target, method string, body []byte, contentType, idemKey string, allowRawSecret bool) (*Response, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -293,6 +294,12 @@ func (c *Client) once(ctx context.Context, target, method string, body []byte, c
 		if resp.StatusCode >= 400 {
 			return nil, &Error{Kind: KindHTTP, Code: httpCode(resp.StatusCode), Status: resp.StatusCode,
 				Message: "upstream returned a non-JSON error response"}
+		}
+		// Secret download routes return the export document itself rather than
+		// the JSON control envelope. Accept that only for a secret operation on
+		// an HTTP 200; every other non-JSON success stays a hard decode error.
+		if allowRawSecret {
+			return &Response{Status: resp.StatusCode, Data: json.RawMessage(raw), ObservedAt: time.Now().UTC()}, nil
 		}
 		return nil, &Error{Kind: KindDecode, Code: "RESPONSE_DECODE", Message: "response is not the documented envelope"}
 	}
