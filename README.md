@@ -29,10 +29,13 @@ English · [Русский](README.ru.md)
 > `policy.role: "admin"` for full gateway management (109 of the 115 tools — every
 > operation outside the six-tool secret scope, including destructive ones).
 > `secret-operator` is a separate decision that adds the six reveal/export tools.
-> Keep the client's own approval gate:
-> with Hermes `trust: untrusted`, every write-capable MCP call still asks the user.
+> Keep the client's own approval gate. With Hermes `trust: untrusted`, a write-capable
+> MCP call asks the user on the standard approval surface while the profile runs
+> approvals. `approvals.mode: off`, `/yolo`/`--yolo`, or a remembered per-tool Allow
+> suppress that prompt, and `trust: untrusted` alone then guarantees nothing.
 > `policy.allow_unapproved_apply: true` removes only the extra out-of-chat
 > `gpt-load-mcp approve` step for change sets; it does not bypass that client gate.
+> A role or a delegation flag authorizes a posture, not a particular live write.
 
 > **Pinned to GPT-Load `v2.0.0-rc.67`.** Upstream has since published `v2.0.0-rc.68`.
 > Against any other version this server stays **read-only**: writes, probes and secret
@@ -99,12 +102,16 @@ so an omitted role cannot mutate the gateway. Choose one posture and record it:
   does not reach the six raw-secret reveal/export tools; those require `secret-operator`,
   which is a strict superset and also grants deletes.
 - **`operator`** is the middle tier, not "full admin": it adds non-destructive mutations
-  and probes but cannot delete objects, change settings or channels, or delete access
-  keys and prices.
+  and probes but cannot delete objects, change global settings
+  (`gptload_settings_update`) or a group's channel, or delete access keys and prices.
+  `gptload_group_settings_update` is operator-scope.
 
 Whichever role you choose, keep the MCP client's approval gate. With Hermes
-`trust: untrusted`, a tool without `readOnlyHint` asks the user before every call; the
-server's role is a second, local guard, not a replacement for that consent.
+`trust: untrusted` and approvals active (`approvals.mode` `smart` or `manual`), a tool
+without `readOnlyHint` asks the user before every call. A profile with
+`approvals.mode: off`, a YOLO session, or a remembered per-tool Allow gets no prompt,
+and there the server role is the only gate. The role is a second, local guard, not a
+replacement for host consent.
 
 `journal` bounds the server's own state: at most `max_plans` plan files of at most
 `max_plan_bytes` each, an append-only journal of at most `max_journal_bytes`, and
@@ -206,8 +213,9 @@ A boolean `confirmed=true`, or a token repeated by the model, is not approval. A
 is a local CLI action on the host that owns the journal, or an explicit
 `policy.allow_unapproved_apply` delegation for headless automation. That delegation
 removes only the CLI step for change sets; the client's own approval gate is separate
-and remains in force — for example, Hermes `trust: untrusted` still asks before
-`gptload_change_apply` runs.
+and remains in force where the host runs approvals — for example, Hermes
+`trust: untrusted` with `approvals.mode` `smart`/`manual` asks before
+`gptload_change_apply` runs, while `approvals.mode: off` or YOLO suppresses that prompt.
 
 ## What it covers
 
@@ -293,8 +301,11 @@ provider quota), and `secret_export` (the payload never enters model context).
   (create/update/delete a group, credential, proxy, access key or price) execute
   immediately at the configured role with no plan and no server-side approval step, and
   those calls are **not** written to the MCP journal. "No approval step" here is
-  server-side only: the MCP client's trust gate still applies, and with Hermes
-  `trust: untrusted` the user is asked before the call reaches the server. The journal
+  server-side only: while the host runs approvals the MCP client's trust gate still
+  applies, and with Hermes `trust: untrusted` plus `approvals.mode` `smart`/`manual`
+  the user is asked before the call reaches the server. With `approvals.mode: off`,
+  YOLO, or a remembered per-tool Allow no prompt appears, and the configured role is
+  the only gate left. The journal
   covers plan approval, cancellation, plan steps and reconciles only. If you need a
   recorded approval for every change, use change sets instead of direct mutations.
 - **Config parsing fails closed.** Unknown config keys are rejected, a typo cannot
