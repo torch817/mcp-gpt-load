@@ -16,17 +16,17 @@ English · [Русский](README.ru.md)
 [![status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange)](#safety-model)
 
 > **Experimental (pre-1.0).** This is not production-ready software, and it has had no
-> external security audit or certification. The defects listed below were found by an
-> internal, independent review of this repository. The code published at this commit has
-> known safety defects: **a cancelled change plan can still be applied**, **applying an
-> approved plan does not compare the fingerprints recorded at preview and can overwrite a
-> concurrent edit**, **reconcile can report a group or credential as deleted on a failed
-> read**, **a direct write whose response is lost can be retried and create a duplicate**,
-> and **outbound destination validation is incomplete** (for example, some Azure OpenAI
-> endpoint forms are not covered, and public hostnames are not resolved before use). Start
-> with `policy.role: "observer"` against a test gateway. Do not give an autonomous agent an
-> `operator` or `admin` role, and do not enable `policy.allow_unapproved_apply`. Do not
-> assume any of these defects is fixed in the published commit.
+> external security audit or certification. The code at this commit repairs four defects
+> found by an internal review and corrects the safety claims of the earlier README. The
+> limits that remain: **outbound destination validation is literal-only — public hostnames
+> are not resolved before use, so DNS rebinding between the check and the dial is not
+> prevented**, **a managed proxy URL can change between the guard's catalog read and the
+> dial**, and **direct single-call mutations are not journaled**. At this commit a cancelled
+> plan is terminal, apply re-checks the expected-before fingerprints recorded at preview, a
+> lost write response is a non-retryable `OUTCOME_UNKNOWN` naming the idempotency key that
+> was sent, and reconcile proves absence only on a `NOT_FOUND` readback. Start with
+> `policy.role: "observer"` against a test gateway. Do not give an autonomous agent an
+> `operator` or `admin` role, and do not enable `policy.allow_unapproved_apply`.
 
 > **Pinned to GPT-Load `v2.0.0-rc.67`.** Upstream has since published `v2.0.0-rc.68`.
 > Against any other version this server stays **read-only**: writes, probes and secret
@@ -235,12 +235,14 @@ provider quota), and `secret_export` (the payload never enters model context).
   expected-before fingerprints for readable targets and returns a `plan_id`;
   `change_apply` refuses without an approval recorded on this host (`APPROVAL_REQUIRED`)
   unless `policy.allow_unapproved_apply` is set, and writes a journal entry before each
-  step. It does **not** compare the recorded fingerprints here: applying an approved plan
-  re-sends its stored steps without noticing that the target changed since preview. Only the
-  direct group-settings and global-settings update tools accept an optional
-  `expected_fingerprint` and refuse a stale write with `PRECONDITION_FAILED`; that is a
-  read-then-write, not an atomic guarantee. Reconcile reports what a readback showed, not
-  proof of absence — see the known defects.
+  step. A cancel is terminal and only one apply can claim a plan. Before a step runs,
+  apply re-reads a readable target and refuses with `PRECONDITION_FAILED` when the
+  fingerprint recorded at preview no longer matches; a failed preflight read is
+  `PRECONDITION_READ_FAILED`/`PRECONDITION_UNAVAILABLE` and the step is not sent, so an
+  edit made after preview is not silently overwritten. This is a read-then-write, not an
+  atomic CAS: a concurrent edit can still land between the check and the write. A create
+  step has no earlier object and therefore carries no fingerprint. Reconcile reports what
+  a readback showed; only a `NOT_FOUND` readback proves absence.
 - **Direct writes are role-gated, not plan-gated.** Single-call mutation tools
   (create/update/delete a group, credential, proxy, access key or price) execute
   immediately at the configured role with no approval step, and those calls are **not**
@@ -249,31 +251,27 @@ provider quota), and `secret_export` (the payload never enters model context).
   instead of direct mutations.
 - **Config parsing fails closed.** Unknown config keys are rejected, a typo cannot
   silently disable a safety setting, and an unknown upstream version blocks writes
-  rather than guessing. This does not make the published build safe overall — see the
+  rather than guessing. This does not make this build safe overall — see the
   known defects below.
 
-**Known defects in this published commit.**
+**Known defects at this commit.**
 
-- `change_cancel` marks a plan cancelled, but `change_apply` does not re-check the
-  terminal state here. A cancelled plan can still be applied after an approval.
-- A direct mutation whose response is lost reports a retryable error without exposing a
-  stable idempotency key. Retrying it can create a duplicate write.
-- Outbound destination validation is incomplete. It does not resolve public hostnames
-  before use, and not every Azure OpenAI endpoint form is covered.
-- Plan apply ignores the expected-before fingerprints taken at preview. `change_preview`
-  stores a fingerprint per step, but `change_apply` never sends it: an approved plan
-  re-applies the stored step values regardless of the target's current state, so an edit
-  made after preview to the same fields is lost. The optional `expected_fingerprint` guard
-  on the direct `gptload_group_settings_update` and `gptload_settings_update` tools does
-  not apply to plans.
-- Reconcile can verify a deletion that did not happen. For `group_delete` and
-  `credential_delete`, `gptload_operation_reconcile` reports a verified absence on **any**
-  error from the group or credential readback — 403, 429, 503 and timeouts included, not
-  only `NOT_FOUND`. Read the resource yourself before treating a deletion as confirmed.
+- Outbound destination validation is literal and read-before-write, not a guarantee.
+  Public hostnames are not resolved before use, so a name can resolve to a metadata or
+  private address at dial time (DNS rebinding) without the policy seeing it. A managed
+  proxy (`proxy_id`) or an out-of-band edit of the proxy catalog can change the effective
+  URL between the guard's catalog read and the dial. Both remain open.
+- Direct single-call mutations (create/update/delete a group, credential, proxy, access
+  key or price) execute at the configured role with no approval step and are **not**
+  written to the MCP journal. Only plans, approvals, cancellations, plan steps and
+  reconciles are journaled. Use change sets when you need a recorded approval.
+- Applying a plan is claimed once per journal, but a plan file copied to another host is
+  outside that claim; `group_create` steps also have no expected-before fingerprint,
+  because there is no earlier object to compare. Treat a restored or copied plan store as
+  new intent and preview it again.
 
-These are defects in the code published at this commit. Do not treat cancellation, plan
-approval, the journal, the destination check or a reconcile verdict as a complete safety
-control in this build.
+Do not treat the destination check, a reconcile verdict or the local journal as a
+complete safety control in this build.
 
 ## Compatibility and status
 

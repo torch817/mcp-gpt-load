@@ -459,10 +459,22 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 			"request_body": map[string]any{"messages": "do not leak me"}}
 		writeData(w, map[string]any{"items": []any{item}, "pagination": map[string]any{"page": page, "page_size": size, "total_items": 1, "total_pages": 1}})
 	case strings.HasPrefix(path, "/logs/") && r.Method == "GET":
-		writeData(w, map[string]any{"request_id": strings.TrimPrefix(path, "/logs/"), "status": "failure",
+		id := strings.TrimPrefix(path, "/logs/")
+		record := map[string]any{"request_id": id, "status": "failure",
 			"client_model": "gpt-x", "protocol": "openai-completions", "failure_category": "upstream_error",
 			"attempts":     []any{map[string]any{"status_code": 500, "error_code": "upstream_500"}},
-			"request_body": map[string]any{"messages": "do not leak me"}})
+			"request_body": map[string]any{"messages": "do not leak me"}}
+		if id == "req-keyed" {
+			// Synthetic record that carries an access key, so route inspection
+			// (which rc.67 refuses without one) can be exercised.
+			record["access_key_id"] = 10
+		}
+		if id == "req-zero-key" {
+			// Synthetic record with an explicit zero key: rc.67 rejects route
+			// inspection for it exactly like a missing key.
+			record["access_key_id"] = 0
+		}
+		writeData(w, record)
 	case path == "/route/inspect" && r.Method == "POST":
 		s.handleRouteInspect(w, body)
 	case path == "/system/update" && r.Method == "GET":

@@ -218,23 +218,34 @@ func (a *API) requestDiagnose(ctx context.Context, in DiagnoseIn) (DiagnoseOut, 
 		out.Facts = append(out.Facts, Fact{Source: "request_log", Fact: itoa(len(log.Attempts)) + " upstream attempt(s) recorded"})
 	}
 	if in.CheckRoute && log.ClientModel != "" {
-		body := map[string]any{"protocol": firstNonEmpty(log.Protocol, "openai-completions"), "external_model": log.ClientModel}
-		if log.AccessKeyID != nil {
-			body["access_key_id"] = *log.AccessKeyID
-		}
-		if routeEnv, rerr := a.invokeEnvelope(ctx, in.InstanceID, "control.route.inspect", nil, body, ""); rerr == nil {
-			out.Route = routeEnv.Data
-			var route struct {
-				Routable         bool   `json:"routable"`
-				ReasonCode       string `json:"reason_code"`
-				ObservedAtMS     int64  `json:"observed_at_ms"`
-				SnapshotRevision uint64 `json:"snapshot_revision"`
-			}
-			_ = json.Unmarshal(routeEnv.RawData(), &route)
-			out.Facts = append(out.Facts, Fact{Source: "route/inspect", Fact: "current snapshot routable=" + boolWord(route.Routable) + " reason=" + route.ReasonCode})
-			out.Warnings = append(out.Warnings, "the route snapshot was taken now; it does not prove what the scheduler chose for the historical request")
+		if log.AccessKeyID == nil || *log.AccessKeyID == 0 {
+			// rc.67 route inspect requires a nonzero access_key_id; a request
+			// with a missing or zero key would be refused upstream
+			// (VALIDATION_FAILED) and tells the caller nothing. Report the
+			// missing input as a fact and skip the call instead of sending a
+			// request this server knows is invalid (gptload_route_inspect
+			// enforces the same requirement).
+			out.Facts = append(out.Facts, Fact{Source: "request_log",
+				Fact: "no usable access_key_id (missing or zero) in this log record; route inspection is unavailable for it"})
+			out.Warnings = append(out.Warnings,
+				"route/inspect was not called: this log record has no usable access_key_id, and rc.67 route inspection requires a nonzero one. Find the key with gptload_access_keys_list, then call gptload_route_inspect directly")
 		} else {
-			out.Warnings = append(out.Warnings, "route/inspect failed: "+AsToolError(rerr).Code)
+			body := map[string]any{"protocol": firstNonEmpty(log.Protocol, "openai-completions"), "external_model": log.ClientModel,
+				"access_key_id": *log.AccessKeyID}
+			if routeEnv, rerr := a.invokeEnvelope(ctx, in.InstanceID, "control.route.inspect", nil, body, ""); rerr == nil {
+				out.Route = routeEnv.Data
+				var route struct {
+					Routable         bool   `json:"routable"`
+					ReasonCode       string `json:"reason_code"`
+					ObservedAtMS     int64  `json:"observed_at_ms"`
+					SnapshotRevision uint64 `json:"snapshot_revision"`
+				}
+				_ = json.Unmarshal(routeEnv.RawData(), &route)
+				out.Facts = append(out.Facts, Fact{Source: "route/inspect", Fact: "current snapshot routable=" + boolWord(route.Routable) + " reason=" + route.ReasonCode})
+				out.Warnings = append(out.Warnings, "the route snapshot was taken now; it does not prove what the scheduler chose for the historical request")
+			} else {
+				out.Warnings = append(out.Warnings, "route/inspect failed: "+AsToolError(rerr).Code)
+			}
 		}
 	}
 	if log.FailureCategory != "" || log.ErrorCode != "" {
@@ -275,7 +286,7 @@ func RegisterLogs(s *mcp.Server, a *API) []string {
 	}, a.logGet)
 	add(s, &mcp.Tool{
 		Name: "gptload_request_diagnose", Title: "Diagnose a request",
-		Description: "Join a request log with an optional current route snapshot, and separate observed facts from low/medium-confidence hypotheses.",
+		Description: "Join a request log with an optional current route snapshot, and separate observed facts from low/medium-confidence hypotheses. A route snapshot needs an access_key_id in the log record; without one the tool says so and does not call route/inspect.",
 		Annotations: readOnly(),
 	}, a.requestDiagnose)
 	return []string{"gptload_logs_list", "gptload_log_get", "gptload_request_diagnose"}

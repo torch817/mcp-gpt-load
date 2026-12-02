@@ -82,13 +82,25 @@ func (a *API) guardBodyTargets(ctx context.Context, instanceID string, body any)
 		}
 	}
 	// rc.67 validates channel params with exact keys (objectSchema.validate), so
-	// only the exact `base_url` member is a destination here. Other params are
-	// channel-specific and are not scanned for arbitrary URL text.
+	// only the declared destination members are checked here. `base_url` is the
+	// fixed/overridable preset target; `endpoint` is the azure_openai target,
+	// which the executor copies into schemas.AzureKeyConfig.Endpoint and dials.
+	// Only azure_openai declares `endpoint`, and the upstream validator rejects
+	// an unknown param key, so checking it unconditionally cannot hide a
+	// request that would otherwise work: every other channel refuses the body
+	// before any destination is used. Checking it unconditionally matters
+	// because a group settings step may replace params without naming its
+	// channel. Other params are channel-specific and are not scanned for
+	// arbitrary URL text.
 	if value, ok := top["params"]; ok {
 		var params map[string]json.RawMessage
 		if err := json.Unmarshal(value, &params); err == nil && params != nil {
-			if base, ok := params["base_url"]; ok {
-				target, err := destinationString(base, "params.base_url")
+			for _, key := range []string{"base_url", "endpoint"} {
+				raw, ok := params[key]
+				if !ok {
+					continue
+				}
+				target, err := destinationString(raw, "params."+key)
 				if err != nil {
 					return err
 				}

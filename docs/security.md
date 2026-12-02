@@ -119,11 +119,15 @@ are one member. Two spellings of the same member in one object make the effectiv
 destination depend on member order upstream, so the request is refused
 (`INVALID_PARAMETER`) instead of guessed. A non-object, or a member of the wrong
 type, is refused the same way. Nothing else in a body is scanned for URL text:
-channel `params` are validated by rc.67 with exact keys, so only `base_url` is a
-destination there. A target written as an address literal is also decoded in its
-alternate forms (`2852039166`, `0xA9FEA9FE`, octal, one-to-three-part IPv4, an IPv6
-zone identifier) before the hostname allow path; this is literal parsing, not
-resolution.
+channel `params` are validated by rc.67 with exact keys, so only `base_url` and
+`endpoint` are destinations there. `endpoint` is the `azure_openai` target (rc.67
+copies it into `schemas.AzureKeyConfig.Endpoint` and dials it); it is checked
+whenever present, including in a group settings step that replaces params without
+naming its channel, because rc.67 rejects an unknown param key for every other
+channel before any destination is used. A target written as an address literal is
+also decoded in its alternate forms (`2852039166`, `0xA9FEA9FE`, octal,
+one-to-three-part IPv4, an IPv6 zone identifier) before the hostname allow path;
+this is literal parsing, not resolution.
 
 `proxy_config.proxy_id` (and a group `proxy.proxy_id`) is a reference, not a URL.
 rc.67 validates that the id exists and is enabled and resolves the URL from the

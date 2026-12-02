@@ -105,13 +105,13 @@ type ChangeStep struct {
 	AccessKeyID       uint64         `json:"access_key_id,omitempty"`
 	ProxyID           uint64         `json:"proxy_id,omitempty"`
 	PriceID           uint64         `json:"price_id,omitempty"`
-	ConfirmName       string         `json:"confirm_name,omitempty" jsonschema:"required for group_delete"`
+	ConfirmName       string         `json:"confirm_name,omitempty" jsonschema:"group_delete: exact current group name; proxy_update: proxy name; also accepted as a backwards-compatible alias for the group_create name"`
 	ConfirmMask       string         `json:"confirm_mask,omitempty" jsonschema:"required for credential_delete"`
 	Settings          map[string]any `json:"settings,omitempty" jsonschema:"keyed settings document for the global settings_update op only"`
 	ChannelID         string         `json:"channel_id,omitempty"`
 	ConfirmSameTarget bool           `json:"confirm_same_target,omitempty"`
 	Models            any            `json:"models,omitempty" jsonschema:"group_create and group_models_update: rc.67 group model array; every entry needs id and alias_enabled"`
-	Name              *string        `json:"name,omitempty"`
+	Name              *string        `json:"name,omitempty" jsonschema:"group_create: new group name (confirm_name is accepted as a legacy alias); group_settings_update, credential_update and access_key_update: new object name"`
 	Status            *string        `json:"status,omitempty"`
 	Enabled           *bool          `json:"enabled,omitempty" jsonschema:"group_settings_update: enable/disable the group"`
 	ValidationModel   *string        `json:"validation_model,omitempty"`
@@ -265,10 +265,11 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		upstreamOp = "control.groups.settings.update"
 		target = "group:" + itoa64(int64(step.GroupID))
 		// The group settings proxy object is the same rc.67
-		// outboundproxy.Config as the global one; check it at preview so a
-		// denied destination never becomes a stored plan.
-		if step.Proxy != nil {
-			if err := a.guardBodyTargets(ctx, instanceID, map[string]any{"proxy": step.Proxy}); err != nil {
+		// outboundproxy.Config as the global one, and params is the same
+		// channel-parameter document a create carries; check both at preview so
+		// a denied destination never becomes a stored plan.
+		if step.Proxy != nil || step.Params != nil {
+			if err := a.guardBodyTargets(ctx, instanceID, map[string]any{"proxy": step.Proxy, "params": step.Params}); err != nil {
 				return view, "", "", false, "", err
 			}
 		}
@@ -288,8 +289,13 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		upstreamOp = "control.groups.models.update"
 		target = "group:" + itoa64(int64(step.GroupID)) + "/models"
 	case "group_create":
-		if step.ConfirmName == "" || step.ChannelID == "" || step.ConnectionType == "" {
-			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: name, channel_id and connection_type are required", index)
+		createName, nameErr := groupCreateStepName(index, step)
+		if nameErr != nil {
+			return view, "", "", false, "", nameErr
+		}
+		if createName == "" || step.ChannelID == "" || step.ConnectionType == "" {
+			return view, "", "", false, "", toolErr("INVALID_STEP",
+				"step %d: name (or the backwards-compatible confirm_name), channel_id and connection_type are required", index)
 		}
 		if step.Models == nil {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: models is required by rc.67 (an empty array is valid)", index)
@@ -297,8 +303,14 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 		if err := validateStepModels(index, step.Models); err != nil {
 			return view, "", "", false, "", err
 		}
+		// Share the request-body destination guard with the apply path: a
+		// denied params/endpoint (azure) or proxy destination must never become
+		// a stored plan.
+		if err := a.guardBodyTargets(ctx, instanceID, map[string]any{"params": step.Params, "proxy": step.Proxy}); err != nil {
+			return view, "", "", false, "", err
+		}
 		upstreamOp = "control.groups.create"
-		target = "group:new:" + step.ConfirmName
+		target = "group:new:" + createName
 	case "group_delete":
 		if step.GroupID == 0 || step.ConfirmName == "" {
 			return view, "", "", false, "", toolErr("INVALID_STEP", "step %d: group_id and confirm_name are required", index)
@@ -417,6 +429,29 @@ func (a *API) validateStep(ctx context.Context, index int, instanceID string, st
 	view.Fingerprint = fingerprint
 	view.Validation = "accepted by the local validator; upstream validates again on apply"
 	return view, upstreamOp, target, irreversible, fingerprint, nil
+}
+
+// groupCreateStepName resolves the group name of a group_create step. `name` is
+// the documented field; `confirm_name` remains accepted because plan files,
+// clone and migration callers written before the fix carry it. Supplying both
+// with different values is contradictory: the plan would silently create a
+// group under one of them, so it is refused instead of guessed.
+func groupCreateStepName(index int, step ChangeStep) (string, error) {
+	fromName := ""
+	if step.Name != nil {
+		fromName = *step.Name
+	}
+	fromConfirm := step.ConfirmName
+	named := strings.TrimSpace(fromName) != ""
+	confirmed := strings.TrimSpace(fromConfirm) != ""
+	if named && confirmed && fromName != fromConfirm {
+		return "", toolErr("INVALID_STEP",
+			"step %d: name %q and confirm_name %q disagree for group_create; supply one name", index, fromName, fromConfirm)
+	}
+	if named {
+		return fromName, nil
+	}
+	return fromConfirm, nil
 }
 
 // validateStepModels rejects a model document that the apply path is guaranteed
@@ -794,8 +829,12 @@ func (a *API) executeStep(ctx context.Context, instanceID string, step journal.P
 		if err != nil {
 			return nil, err
 		}
+		createName, nameErr := groupCreateStepName(step.Index, in)
+		if nameErr != nil {
+			return nil, nameErr
+		}
 		env, err := a.groupCreate(ctx, GroupCreateIn{
-			InstanceID: instanceID, Name: in.ConfirmName, ChannelID: in.ChannelID,
+			InstanceID: instanceID, Name: createName, ChannelID: in.ChannelID,
 			ConnectionType: in.ConnectionType, Params: in.Params, Models: models,
 			Priority: in.Priority, PriceMultiplier: in.PriceMultiplier,
 		})

@@ -181,17 +181,38 @@ type UsageReportIn struct {
 	ChannelID     string  `json:"channel_id,omitempty"`
 	CredentialID  *uint64 `json:"credential_id,omitempty"`
 	UpstreamModel string  `json:"upstream_model,omitempty"`
-	Format        string  `json:"format,omitempty" jsonschema:"json|markdown|csv, default json"`
-	Persist       *bool   `json:"persist,omitempty" jsonschema:"write the report to an artifact (default true)"`
+	Format        string  `json:"format,omitempty" jsonschema:"json|markdown|csv, default json; report_text always carries the rendered document"`
+	Persist       *bool   `json:"persist,omitempty" jsonschema:"write the report to an artifact (default true); report_text is returned in-band either way"`
 	DisplayTZ     string  `json:"display_timezone,omitempty" jsonschema:"IANA timezone label recorded in the report; calculations stay UTC"`
 }
 
 type UsageReportOut struct {
-	InstanceID string            `json:"instance_id"`
-	Format     string            `json:"format"`
+	InstanceID string `json:"instance_id"`
+	Format     string `json:"format"`
+	// ReportText is the rendered document for the requested format: markdown,
+	// CSV, or pretty JSON. It is the same bytes the artifact holds, returned
+	// in-band so the caller can read the report without the local-only
+	// artifact CLI. The structured Report below is always present.
+	ReportText string            `json:"report_text"`
 	Report     *analytics.Report `json:"report"`
 	Artifact   *artifacts.Meta   `json:"artifact,omitempty"`
 	Warnings   []string          `json:"warnings,omitempty"`
+}
+
+// renderReport produces the in-band document for a usage report. One payload
+// serves both report_text and the artifact, so the two can never disagree.
+func renderReport(report analytics.Report, format string) ([]byte, string, string, error) {
+	switch format {
+	case "json":
+		payload, err := report.JSON()
+		return payload, "application/json", "json", err
+	case "markdown":
+		return []byte(report.Markdown()), "text/markdown", "md", nil
+	case "csv":
+		payload, err := report.CSV()
+		return payload, "text/csv", "csv", err
+	}
+	return nil, "", "", toolErr("INVALID_PARAMETER", "format must be json, markdown or csv")
 }
 
 func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut, error) {
@@ -240,6 +261,11 @@ func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut
 	}
 
 	out := UsageReportOut{InstanceID: instance, Format: format, Report: &report}
+	payload, contentType, ext, err := renderReport(report, format)
+	if err != nil {
+		return UsageReportOut{}, toolErr("REPORT_RENDER_FAILED", "%s", err.Error())
+	}
+	out.ReportText = string(payload)
 	persist := true
 	if in.Persist != nil {
 		persist = *in.Persist
@@ -250,22 +276,6 @@ func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut
 	if a.Artifacts == nil {
 		out.Warnings = append(out.Warnings, "no artifact root configured: report returned inline only")
 		return out, nil
-	}
-	var payload []byte
-	var contentType, ext string
-	switch format {
-	case "json":
-		payload, err = report.JSON()
-		contentType, ext = "application/json", "json"
-	case "markdown":
-		payload = []byte(report.Markdown())
-		contentType, ext = "text/markdown", "md"
-	case "csv":
-		payload, err = report.CSV()
-		contentType, ext = "text/csv", "csv"
-	}
-	if err != nil {
-		return UsageReportOut{}, toolErr("REPORT_RENDER_FAILED", "%s", err.Error())
 	}
 	meta, err := a.Artifacts.PutText(artifacts.KindReport, contentType, payload, artifacts.Meta{
 		Operation: "gptload_usage_report", Instance: instance, Source: "usage report",
@@ -483,7 +493,7 @@ func RegisterReports(s *mcp.Server, a *API) []string {
 	}, a.usageCompare)
 	add(s, &mcp.Tool{
 		Name: "gptload_usage_report", Title: "Export a usage report",
-		Description: "Render JSON/Markdown/CSV usage report with data-quality notes; stored as a redacted artifact when an artifact root exists.",
+		Description: "Render a JSON/Markdown/CSV usage report with data-quality notes. The rendered document is returned in report_text for every format and persist setting, and stored as a redacted artifact when an artifact root exists.",
 		Annotations: readOnly(),
 	}, a.usageReport)
 	add(s, &mcp.Tool{

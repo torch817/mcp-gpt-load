@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+* Azure OpenAI `params.endpoint` is now a guarded destination everywhere the body
+  carries channel params: group create, model discovery, group settings update and the
+  change-set preview/apply path (shared `guardBodyTargets`, so a carrier added later is
+  covered too). rc.67 validates params by exact key and only `azure_openai` declares
+  `endpoint`, so the guard checks `base_url` and `endpoint` only and still does not scan
+  arbitrary param text. A denied endpoint is refused before any upstream call
+  (`TARGET_METADATA`/policy code with zero writes or probes) and never becomes a stored
+  plan; `docs/security.md` is corrected.
+* Change sets: `group_create` accepts the documented `name` field instead of requiring
+  `confirm_name` while the error named `name`. `confirm_name` remains accepted as a
+  backwards-compatible alias, so existing plan files and clone/migration callers keep
+  working; supplying both with different values is refused as `INVALID_STEP` rather than
+  guessing, and the plan target/created group use the resolved name.
+* `gptload_request_diagnose` no longer sends `route/inspect` when the log record has no
+  `access_key_id` (rc.67 rejects that call with `VALIDATION_FAILED`). It reports the
+  missing input as an observed fact and a warning that points at
+  `gptload_access_keys_list` / `gptload_route_inspect`, and returns no route snapshot.
+* `gptload_usage_report` now returns `report_text` — the rendered document for the
+  requested format (markdown, CSV or pretty JSON) — in every response, including
+  `persist:false`; the artifact, when written, holds the same bytes. CSV keeps the
+  existing spreadsheet-formula guard.
+
 * Change sets: a cancelled plan is terminal and can no longer be applied; apply
   re-reads the target and refuses with `PRECONDITION_FAILED` when the
   expected-before fingerprint recorded at preview no longer matches, and a failed
