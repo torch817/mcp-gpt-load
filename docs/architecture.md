@@ -45,7 +45,7 @@ internal/tools  ── typed MCP tools, resources, prompts
 
 ## Why a single envelope
 
-84 of the 115 tools return `Envelope`; the other 31 return task-specific output (health,
+85 of the 116 tools return `Envelope`; the other 31 return task-specific output (health,
 change sets, usage reports, introspection, routing, artifacts, the journal, diff/export).
 For the envelope families the reason is honesty and stability:
 
@@ -61,10 +61,10 @@ The trade-off is a permissive `data` schema. `docs/compatibility.md` states whic
 upstream DTO the data follows, and typed tools (`usage`, `route_inspect`, `capabilities`,
 `health`, `change sets`, `diff`) expose fully typed output.
 
-The envelope deliberately has no `report` member. An earlier dead field cost 84 copies of
+The envelope deliberately has no `report` member. An earlier dead field cost 85 copies of
 the 8.6 KB analytics schema in every `tools/list`; the only structured report lives on
 `UsageReportOut`, where it is populated and required. `internal/tools/schema_budget_test.go`
-guards the measured ~272.0 KB frame and the 115-name contract.
+guards the measured ~275.2 KB frame, the 116-name contract and the additive quota tool.
 
 ## State
 

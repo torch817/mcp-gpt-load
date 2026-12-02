@@ -129,6 +129,7 @@ var composedTools = map[string]string{
 	"gptload_doctor":                "local: config/auth/version/data-health checks without restart or discovery",
 	"gptload_audit_log":             "local: the MCP journal of its own mutation attempts",
 	"gptload_collection_health":     "composed: /api/usage collection_health + /api/health telemetry fields",
+	"gptload_subscription_quota":    "composed reads: paginated subscription groups + credentials + credential observations; window kind from window_seconds and estimated reference cost per window",
 	"gptload_request_diagnose":      "composed: /api/logs/:id plus optional /api/route/inspect; fact vs hypothesis is labeled",
 	"gptload_artifacts_list":        "local: artifact metadata only",
 	"gptload_artifact_metadata":     "local: artifact metadata only",

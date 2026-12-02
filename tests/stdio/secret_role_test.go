@@ -1,8 +1,8 @@
 package stdio_test
 
-// Full-115 reachability as the packaged binary under the secret-operator role.
+// Full-116 reachability as the packaged binary under the secret-operator role.
 // The host config is deliberately not changed: this file proves the supported
-// role can reach all 115 tools, that all secret artifacts are owner-only
+// role can reach all 116 tools, that all secret artifacts are owner-only
 // (0600 file / 0700 root), that no secret enters data/journal/stderr, and that
 // admin is still denied those six operations. OAuth is asserted reachable only
 // against the synthetic fake API; no provider endpoint is contacted.
@@ -60,7 +60,7 @@ func artifactIDFrom(t *testing.T, name string, out toolCallResult) string {
 	return env.Artifact.ID
 }
 
-func TestSecretOperatorReachesAll115WithOwnerOnlyArtifacts(t *testing.T) {
+func TestSecretOperatorReachesAll116WithOwnerOnlyArtifacts(t *testing.T) {
 	fake := fakeapi.New().Seed()
 	fake.Version = "2.0.0-rc.68"
 	// Distinct synthetic values make the leak scans meaningful; the fixture's
@@ -90,8 +90,8 @@ func TestSecretOperatorReachesAll115WithOwnerOnlyArtifacts(t *testing.T) {
 	s.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
 
 	schemas := toolSchemas(t, s)
-	if len(schemas) != len(contracts.Tools()) || len(schemas) != 115 {
-		t.Fatalf("secret-operator tools/list = %d, want 115", len(schemas))
+	if len(schemas) != len(contracts.Tools()) || len(schemas) != 116 {
+		t.Fatalf("secret-operator tools/list = %d, want 116", len(schemas))
 	}
 	for _, name := range contracts.Tools() {
 		if _, ok := schemas[name]; !ok {

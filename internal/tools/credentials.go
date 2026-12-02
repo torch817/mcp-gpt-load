@@ -28,7 +28,11 @@ func (a *API) credentialsList(ctx context.Context, in CredentialsListIn) (Envelo
 	if err != nil {
 		return Envelope{}, err
 	}
-	q := pageQuery(in.Page, snapCredentialPageSize(in.PageSize), a.Config.Limits.MaxPageSize, map[string]string{
+	pageSize, err := a.credentialPageSizeFor(in.PageSize)
+	if err != nil {
+		return Envelope{}, err
+	}
+	q := pageQuery(in.Page, pageSize, 0, map[string]string{
 		"q": in.Q, "status": in.Status,
 	})
 	env, err := a.read(ctx, in.InstanceID, "control.group-credentials.list", p, q)
@@ -45,22 +49,38 @@ func (a *API) credentialsList(ctx context.Context, in CredentialsListIn) (Envelo
 		return Envelope{}, toolErr("RESPONSE_SHAPE", "credential collection does not match rc.67: %s", err.Error())
 	}
 	env.Pagination = &coll.Pagination
-	env.Completeness = &Completeness{Scope: "credentials", Records: int64(len(coll.Items))}
+	env.Completeness = collectionCompleteness("credentials", len(coll.Items), coll.Pagination, pageSize)
 	return *env, nil
 }
 
-func snapCredentialPageSize(v int) int {
-	if v == 0 {
-		return 0
+// credentialPageSizeFor returns a page size the credential collection route
+// accepts. rc.67 accepts exactly 20, 50 and 100; a local limit below 20 cannot
+// be expressed and is refused locally instead of sending an invalid value.
+func (a *API) credentialPageSizeFor(requested int) (int, error) {
+	limit := a.Config.Limits.MaxPageSize
+	if limit <= 0 {
+		limit = 100
 	}
-	switch {
-	case v <= 20:
-		return 20
-	case v <= 50:
-		return 50
-	default:
-		return 100
+	target := 50 // the upstream default when page_size is omitted
+	if requested > 0 {
+		target = 100
+		for _, candidate := range []int{20, 50, 100} {
+			if requested <= candidate {
+				target = candidate
+				break
+			}
+		}
 	}
+	if target <= limit {
+		return target, nil
+	}
+	for _, candidate := range []int{100, 50, 20} {
+		if candidate <= limit {
+			return candidate, nil
+		}
+	}
+	return 0, toolErr("LIMIT_EXCEEDED",
+		"limits.max_page_size is %d, but GPT Load credential collections accept only 20, 50 or 100; raise the limit to at least 20", limit)
 }
 
 func (a *API) credentialGet(ctx context.Context, in CredentialIn) (Envelope, error) {
@@ -132,11 +152,7 @@ func (a *API) credentialDelete(ctx context.Context, in CredentialDeleteIn) (Enve
 	if err != nil {
 		return Envelope{}, err
 	}
-	var detail struct {
-		Mask string `json:"mask"`
-	}
-	_ = json.Unmarshal(current.RawData(), &detail)
-	if detail.Mask != in.ConfirmMask {
+	if mask := credentialMask(current.RawData()); mask != in.ConfirmMask {
 		return Envelope{}, toolErr("CONFIRMATION_MISMATCH", "confirm_mask does not match the live credential mask; delete refused")
 	}
 	env, err := a.mutate(ctx, in.InstanceID, "control.group-credentials.delete", p, nil, "", "", nil)
@@ -325,7 +341,56 @@ func (a *API) credentialQuotaHistory(ctx context.Context, in QuotaHistoryIn) (En
 	if err != nil {
 		return Envelope{}, err
 	}
+	if err := augmentQuotaHistory(env); err != nil {
+		return Envelope{}, err
+	}
+	env.Warnings = append(env.Warnings,
+		"used_basis_points is the native unit: hundredths of a percent (250 = 2.5%). used_percent is derived from it; window_kind is derived from window_seconds, never from the upstream id/label_key")
 	return *env, nil
+}
+
+// augmentQuotaHistory adds derived, non-destructive fields to the upstream
+// quota history document: the window kind from window_seconds and a percent
+// reading of each basis-point sample. Unknown fields are preserved.
+func augmentQuotaHistory(env *Envelope) error {
+	var doc map[string]any
+	if err := json.Unmarshal(env.RawData(), &doc); err != nil {
+		return toolErr("RESPONSE_SHAPE", "quota history does not match rc.67: %s", err.Error())
+	}
+	rawWindows, ok := doc["windows"].([]any)
+	if !ok {
+		rawWindows = []any{}
+	}
+	for _, rawWindow := range rawWindows {
+		window, ok := rawWindow.(map[string]any)
+		if !ok {
+			continue
+		}
+		var seconds *int64
+		if value, ok := window["window_seconds"].(float64); ok {
+			converted := int64(value)
+			seconds = &converted
+		}
+		window["window_kind"] = windowKind(seconds)
+		if label := periodLabel(seconds); label != "" {
+			window["period_label"] = label
+		}
+		rawPoints, ok := window["points"].([]any)
+		if !ok {
+			continue
+		}
+		for _, rawPoint := range rawPoints {
+			point, ok := rawPoint.(map[string]any)
+			if !ok {
+				continue
+			}
+			if basis, ok := point["used_basis_points"].(float64); ok {
+				point["used_percent"] = basis / 100
+			}
+		}
+	}
+	env.SetData(mustJSON(doc))
+	return nil
 }
 
 type ResetCreditIn struct {
@@ -345,11 +410,7 @@ func (a *API) credentialResetCreditConsume(ctx context.Context, in ResetCreditIn
 	if err != nil {
 		return Envelope{}, err
 	}
-	var detail struct {
-		Mask string `json:"mask"`
-	}
-	_ = json.Unmarshal(current.RawData(), &detail)
-	if detail.Mask == "" || detail.Mask != in.Confirm {
+	if mask := credentialMask(current.RawData()); mask == "" || mask != in.Confirm {
 		return Envelope{}, toolErr("CONFIRMATION_MISMATCH", "confirm must equal the live credential mask; consuming a reset credit is irreversible")
 	}
 	op := compat.MustLookup("control.group-credentials.reset-credit-consume")
@@ -472,6 +533,25 @@ func (a *API) secretCall(ctx context.Context, instanceID, opID string, params ma
 		return Envelope{}, err
 	}
 	return *env, nil
+}
+
+// credentialMask reads the mask from the rc.67 detail document, which nests the
+// credential (`data.credential.mask`). A flat `data.mask` is accepted only as a
+// fallback so an older fixture shape still works; rc.67 itself never sends it.
+func credentialMask(raw json.RawMessage) string {
+	var detail struct {
+		Mask       string `json:"mask"`
+		Credential struct {
+			Mask string `json:"mask"`
+		} `json:"credential"`
+	}
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		return ""
+	}
+	if detail.Credential.Mask != "" {
+		return detail.Credential.Mask
+	}
+	return detail.Mask
 }
 
 func maskSecret(secret string) string {

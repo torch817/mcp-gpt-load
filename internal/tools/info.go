@@ -540,14 +540,6 @@ func (a *API) homeStatistics(ctx context.Context, in InstanceIn) (Envelope, erro
 	return *env, nil
 }
 
-func (a *API) subscriptionAccounts(ctx context.Context, in InstanceIn) (Envelope, error) {
-	env, err := a.read(ctx, in.InstanceID, "control.home.subscription-accounts", nil, nil)
-	if err != nil {
-		return Envelope{}, err
-	}
-	return *env, nil
-}
-
 func (a *API) systemInfo(ctx context.Context, in InstanceIn) (Envelope, error) {
 	env, err := a.read(ctx, in.InstanceID, "control.system.info", nil, nil)
 	if err != nil {
@@ -658,8 +650,8 @@ func RegisterInfo(s *mcp.Server, a *API) []string {
 		Annotations: readOnly(),
 	}, a.homeStatistics)
 	add(s, &mcp.Tool{
-		Name: "gptload_subscription_accounts", Title: "Subscription accounts",
-		Description: "Return the subscription account summary used by the home view.",
+		Name: "gptload_subscription_accounts", Title: "Subscription accounts (home widget)",
+		Description: "Return the GPT Load home subscription widget: at most 4 accounts with activity in the last 24h, sanitized and explicitly marked incomplete. It is not the account inventory; use gptload_subscription_quota for the complete paginated inventory with quota windows and estimated reference cost.",
 		Annotations: readOnly(),
 	}, a.subscriptionAccounts)
 	add(s, &mcp.Tool{

@@ -60,7 +60,11 @@ func (a *API) groupsList(ctx context.Context, in GroupsListIn) (Envelope, error)
 		return Envelope{}, toolErr("RESPONSE_SHAPE", "groups collection does not match rc.67: %s", err.Error())
 	}
 	env.Pagination = &coll.Pagination
-	env.Completeness = &Completeness{Scope: "groups", Records: int64(len(coll.Items)), Partial: false}
+	requested := in.PageSize
+	if requested > a.Config.Limits.MaxPageSize && a.Config.Limits.MaxPageSize > 0 {
+		requested = a.Config.Limits.MaxPageSize
+	}
+	env.Completeness = collectionCompleteness("groups", len(coll.Items), coll.Pagination, requested)
 	return *env, nil
 }
 

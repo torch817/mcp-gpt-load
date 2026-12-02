@@ -526,6 +526,35 @@ func requireNonEmpty(name, v string) error {
 	return nil
 }
 
+// collectionCompleteness states what a collection page actually covers. A page
+// of a multi-page collection is never "complete", and an upstream page_size
+// that differs from the request is reported instead of assumed away.
+func collectionCompleteness(scope string, records int, p Pagination, requestedPageSize int) *Completeness {
+	c := &Completeness{Scope: scope, Records: int64(records)}
+	if p.TotalPages > 1 {
+		c.Partial = true
+		c.Truncated = p.Page < p.TotalPages
+		c.DataQuality = append(c.DataQuality, fmt.Sprintf(
+			"page %d of %d (total_items %d); this is one page of a paginated collection, not the whole set",
+			p.Page, p.TotalPages, p.TotalItems))
+		if p.Page > p.TotalPages {
+			c.DataQuality = append(c.DataQuality, "the requested page is beyond total_pages; the item list is empty")
+		}
+		if !c.Truncated && p.TotalItems > 0 && p.PageSize > 0 && int64(records) < p.PageSize {
+			c.DataQuality = append(c.DataQuality, "this is the last page and carries fewer than page_size items")
+		}
+	}
+	if requestedPageSize > 0 && p.PageSize > 0 && int(p.PageSize) != requestedPageSize {
+		c.Partial = true
+		if int(p.PageSize) < requestedPageSize {
+			c.Truncated = true
+		}
+		c.DataQuality = append(c.DataQuality, fmt.Sprintf(
+			"requested page_size %d, upstream reported page_size %d", requestedPageSize, p.PageSize))
+	}
+	return c
+}
+
 func pageQuery(page, pageSize int, maxPageSize int, filters map[string]string) url.Values {
 	q := url.Values{}
 	if page > 0 {

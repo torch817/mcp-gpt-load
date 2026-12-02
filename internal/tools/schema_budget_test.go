@@ -1,6 +1,6 @@
 package tools
 
-// Schema-budget regression for the 115-tool discovery frame. The baseline
+// Schema-budget regression for the 116-tool discovery frame. The baseline
 // honestly measured 993,159 bytes, 91.3% of it output schemas, and 73.6% of the
 // whole payload was the never-assigned Envelope.Report field. The budget is a
 // contract guard, not a one-off snapshot of one build.
@@ -47,8 +47,8 @@ func listToolsInProcess(t *testing.T, h *harness) []*mcp.Tool {
 }
 
 // TestToolsListSchemaBudget pins the measured post-fix payload: every tool
-// still declares an output schema, names are exactly the registry's 115, the
-// total is under 300 KB, the 84 Envelope tools stay under 3 KB each (a global
+// still declares an output schema, names are exactly the registry's 116, the
+// total is under 300 KB, the 85 Envelope tools stay under 3 KB each (a global
 // 3 KB cap is impossible: the typed usage tools are larger by design), and the
 // usage tools stay under 10 KB with usage_report.report preserved.
 func TestToolsListSchemaBudget(t *testing.T) {
@@ -135,8 +135,8 @@ func TestToolsListSchemaBudget(t *testing.T) {
 			t.Errorf("%s output schema is %d bytes, envelope budget is %d", tool.Name, outBytes[tool.Name], maxEnvelopeToolJSON)
 		}
 	}
-	if envelopeTools != 84 {
-		t.Fatalf("found %d Envelope tools, expected 84", envelopeTools)
+	if envelopeTools != 85 {
+		t.Fatalf("found %d Envelope tools, expected 85", envelopeTools)
 	}
 
 	for _, name := range []string{"gptload_usage_report", "gptload_usage_summary", "gptload_usage_compare"} {

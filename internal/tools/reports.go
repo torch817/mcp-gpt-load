@@ -94,6 +94,7 @@ func (a *API) usageSummary(ctx context.Context, in UsageFilters) (UsageSummaryOu
 		Notes: []string{
 			"granularity and bucket width are computed by GPT Load; this server never invents granularity/group_by parameters",
 			"cost is an estimate from the price table, not a provider invoice",
+			"subscription groups carry no per-token bill: for them the estimate is a reference value of the quota that was consumed, not money charged. Per-window subscription reference cost comes from gptload_subscription_quota",
 			"distribution items are top-5 plus an Other aggregate, not a complete leaderboard",
 		},
 	}, nil
@@ -241,7 +242,7 @@ func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut
 		Usage:         usage,
 		Warnings:      analytics.HealthNotes(usage),
 		Distributions: analytics.DescribeDistributions(usage.Distributions),
-		Notes:         []string{"cost is an estimate; top-5 distributions include an Other aggregate"},
+		Notes:         []string{"cost is an estimate from the price table, not a provider invoice; for subscription groups it is a reference value of consumed quota, not money charged", "top-5 distributions include an Other aggregate"},
 	}
 	report.Filters = map[string]string{}
 	if in.GroupID != nil {

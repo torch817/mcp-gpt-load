@@ -28,9 +28,9 @@ English · [Русский](README.ru.md)
 > lost write response is a non-retryable `OUTCOME_UNKNOWN` naming the idempotency key that
 > was sent, and reconcile proves absence only on a `NOT_FOUND` readback. Choose the
 > posture deliberately: `policy.role: "observer"` for read-only analytics, or
-> `policy.role: "admin"` for full gateway management (109 of the 115 tools — every
+> `policy.role: "admin"` for full gateway management (109 of the 116 tools — every
 > operation outside the six-tool secret scope, including destructive ones).
-> `secret-operator` is the supported role for the full 115 and is a separate decision; the
+> `secret-operator` is the supported role for the full 116 and is a separate decision; the
 > shipped host config is unchanged, so activation is a later node operation.
 > Keep the client's own approval gate. With Hermes `trust: untrusted`, a write-capable
 > MCP call asks the user on the standard approval surface while the profile runs
@@ -99,12 +99,12 @@ so an omitted role cannot mutate the gateway. Choose one posture and record it:
 
 - **Observer / analytics:** keep `policy.role: "observer"`. Reads, usage, logs and route
   inspection work; every write, probe and secret operation returns `ROLE_DENIED`.
-- **Full gateway management:** set `policy.role: "admin"`. That reaches 109 of the 115
+- **Full gateway management:** set `policy.role: "admin"`. That reaches 109 of the 116
   tools — every operation outside the six-tool secret scope, including
   group/credential/proxy/price deletion, settings and channel changes. It deliberately
   does not reach the six raw-secret reveal/export tools; those require `secret-operator`,
   which is a strict superset and also grants deletes.
-- **Full 115 (secret operations):** set `policy.role: "secret-operator"` using
+- **Full 116 (secret operations):** set `policy.role: "secret-operator"` using
   [`examples/config.secret-operator.example.json`](examples/config.secret-operator.example.json).
   All six reveal/download/export tools become callable; every value still goes to a
   `0600` artifact in a `0700` root, and `artifact get` is the only read path. This is the
@@ -187,6 +187,11 @@ name. Prompts are text guidance; they are not a policy or an approval mechanism.
 | `investigate_failure` | "Investigate request `<id>`: log facts first, hypotheses second." | `gptload_request_diagnose` (with `gptload_logs_list` / `gptload_log_get` for raw records) |
 | `safe_change` | "Disable group 7 — preview it, then wait for my approval. It stays disabled until it is explicitly re-enabled; there is no scheduler." | `gptload_change_preview` → local `approve` → `gptload_change_apply` → `gptload_operation_reconcile` |
 
+There is no prompt for quota totals on purpose: the tool is the answer. Ask for "quota
+left across every subscription account" and the agent must call
+`gptload_subscription_quota`; `gptload_subscription_accounts` is the four-account home
+widget and says so in `completeness` and `warnings`.
+
 A read the agent can do on its own. This is a trimmed result of `gptload_groups_list`
 against the fake API fixture (synthetic data):
 
@@ -227,13 +232,14 @@ and remains in force where the host runs approvals — for example, Hermes
 
 ## What it covers
 
-115 typed tools over the 93 control route entries of the pinned release, plus the
-process health route: server and instance info, groups, channels, model discovery,
+116 typed tools over the 93 control route entries of the pinned release, plus the
+process health route (115 existing names plus the additive `gptload_subscription_quota`
+inventory): server and instance info, groups, channels, model discovery,
 client catalog and profiles, model prices, proxies, credentials and staged OAuth,
 access keys, global settings and redaction, request logs, usage analytics, artifacts,
 change sets, and clone/migration/drift checks.
 
-**Two result shapes, not one.** 84 of the 115 tools return the standard envelope:
+**Two result shapes, not one.** 85 of the 116 tools return the standard envelope:
 `instance_id`, `operation`, `observed_at`, `provenance`, `effect`, `upstream_version`,
 `data`, plus pagination, completeness, readback and warning fields when they apply. The
 other 31 tools return task-specific results (28 distinct schemas): change sets, health
@@ -244,13 +250,14 @@ field would lose the answer — a change preview returns `plan_id`, `approval_st
 assume one envelope for every tool.
 
 The discovery frame is bounded: the measured `tools/list` response is about 272.0 KB
-(272,049 bytes of per-tool JSON), down from 993,159 bytes. Removing only the dead
+(275,249 bytes of per-tool JSON), down from 993,159 bytes. Removing only the dead
 `Envelope.report` measured 270,648 bytes; the additive journal output fields
 (`mutation_id`, reconciliation identifiers) account for the remaining ~1.4 KB. The old
 payload carried the never-assigned `Envelope.report` field in 84 output schemas; that
 field is gone, while `usage_report.report` remains required and populated. Every tool
-still declares an output schema, and the names are unchanged. The budget test fails if
-the total exceeds 300 KB, any of the 84 envelope schemas exceeds 3,000 bytes, or a usage
+still declares an output schema, the 115 existing names are unchanged, and the one additive
+tool is counted explicitly. The budget test fails if
+the total exceeds 300 KB, any of the 85 envelope schemas exceeds 3,000 bytes, or a usage
 schema exceeds 10,000 bytes.
 
 Handler-level business failures are MCP tool errors (`isError: true`) with a stable code
@@ -276,7 +283,7 @@ admin key upstream and cannot attribute actions to an MCP actor.
 | `admin` | + destructive mutations (group/credential/proxy/price deletion, settings, channel change) |
 | `secret-operator` | + reveal/download of credentials, access keys and proxies into artifacts |
 
-Tool listing is **not** role-filtered: the server advertises all 115 tools at every
+Tool listing is **not** role-filtered: the server advertises all 116 tools at every
 role and gates the call instead. At `admin`, 109 are callable; the six still refused are
 `proxy_reveal`, `access_key_reveal`, `credential_reveal`, `credential_export`,
 `credentials_export_all` and `stage_oauth_complete`. `secret-operator` is a strict
@@ -288,6 +295,54 @@ a local operator.
 Effects are labelled per call: `read`, `local` (plan and artifact bookkeeping, no
 upstream call), `upstream_mutation`, `upstream_destructive`, `external_probe` (may spend
 provider quota), and `secret_export` (the payload never enters model context).
+
+### Subscription quota and estimated reference cost
+
+`gptload_subscription_accounts` is the GPT Load **home widget**, not the account
+inventory: upstream caps it at four subscription accounts that had at least one
+successful attempt in the last 24 hours, deduplicated by credential identity. The result
+is now marked `partial`/`truncated`, carries `home_view_limit: 4` and
+`selection_window_seconds: 86400`, warns that a short or empty list is not an inventory,
+and points at the complete tool. Account e-mail, proxy configuration and the rest of the
+account payload are dropped; ids, masks, statuses, quota windows and reset-credit counts
+remain.
+
+`gptload_subscription_quota` is the complete read-only path:
+
+1. `GET /api/groups?connection_type=subscription` until `total_pages`, using the
+   returned `page_size` (a local `limits.max_page_size` of 50 lowers the request; it does
+   not silently cap the inventory);
+2. `GET /api/groups/:id/credentials?page_size=…` for every page of every subscription
+   group (rc.67 accepts only 20/50/100; a local limit between values is lowered to an
+   accepted one, below 20 it is refused locally);
+3. one `GET /api/groups/:id/credentials/:credential_id` per credential, because only the
+   detail route populates `observed_usage.estimated_reference_cost_nano_usd`;
+4. dedupe by `channel_id + mask`, keep the newest observation per window, and roll up
+   accounts.
+
+What the payload guarantees:
+
+- **Window identity is `window_seconds`.** rc.67 derives `label_key` from the wire field
+  name, so a 604800-second window can arrive as `id: "primary", label_key: "session"`;
+  `is_primary` means "most utilized window", not "the five-hour window". The upstream ids
+  are reported for audit, `window_kind` is `5h`, `7d`, `custom` or `unknown` from the
+  duration, and `label_conflicts_with_seconds` flags the contradiction.
+- **Missing is not zero.** An absent `window_seconds`, `used`, `remaining` or cost stays
+  `null`; a real zero stays `0`. Reset credits are `null` without an observation, and a
+  disagreement between two memberships is reported as unknown.
+- **Completeness is proven, not assumed.** Every page is counted; a failed page, a
+  `total_items` that differs from the collected count, the `max_credentials` cap or an
+  unread group marks the inventory incomplete and names the reason. A failed detail read
+  keeps the percentage inventory complete but marks cost coverage incomplete.
+- **Percentages are percentage points.** The per-window rollup sums `used_percent`
+  across accounts and reports `coverage_ratio`; it never converts to tokens and never
+  claims every account has equal capacity.
+- **Cost is per window and is not a bill.** `estimated_reference_cost_nano_usd` is the
+  integer nano-USD value GPT Load prices the window's full-hour usage at from its model
+  price table, with `data_complete`, `usage_complete` and `pricing_complete`. A 5h and a
+  7d window cover the same traffic, so the rows are separate and must not be added
+  together. `billed_api_cost` says `not_derived`: subscription quota is not billed, and
+  `/api/usage` estimates use the same price table rather than an invoice.
 
 ## Safety model
 
@@ -372,11 +427,11 @@ release requires a re-audit and a new entry in `compat.SupportedReleases`. There
 "assume latest" mode and no silent route probing. Exact coverage, internal-only routes and
 the honest gaps are in [docs/compatibility.md](docs/compatibility.md).
 
-The code supports the full 115-tool surface under `secret-operator`, and
+The code supports the full 116-tool surface under `secret-operator`, and
 `tests/stdio` exercises all six secret operations plus OAuth reachability against the fake
 API only. This repository does not change the host's role; the shipped host config stays
 `admin` (109 callable) until a separate activation step rewrites it, restarts, and proves
-`hermes mcp test gpt-load` reports 115 with one gated reveal and admin still denied.
+`hermes mcp test gpt-load` reports 116 with one gated reveal and admin still denied.
 
 This is a working implementation, not a production certification. CI runs `gofmt`,
 `go vet`, `go test ./...`, `go test -race ./...`, a build, a catalog check and a

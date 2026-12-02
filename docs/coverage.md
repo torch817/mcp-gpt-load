@@ -95,5 +95,5 @@ control.system.info                            GET    /system/info              
 control.system.update                          GET    /system/update                                             gptload_update_check
 control.usage                                  GET    /usage                                                     gptload_usage_summary, gptload_usage_compare, gptload_usage_report
 
-115 tool names promised by the registry
+116 tool names promised by the registry
 coverage: every registered route is bound to a tool or has an explicit internal-only reason

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+* Subscription quota: fix the truncated-total bug. `gptload_subscription_accounts` was
+  documented as a subscription summary but returns the GPT Load home widget, which
+  upstream caps at four accounts with at least one success in the last 24 hours; on the
+  reported instance it showed 4 of 11 credentials with no completeness marker and passed
+  account e-mail and proxy through. It now returns a sanitized view explicitly marked
+  `partial`/`truncated`, with `home_view_limit: 4`, `selection_window_seconds: 86400` and
+  a warning that points at the complete path.
+* New read-only `gptload_subscription_quota` (116th tool; the 115 existing names are
+  unchanged): paginates every subscription group and credential, validates the returned
+  `page_size`/`total_items`/`total_pages`, deduplicates by `channel_id + mask`, merges the
+  newest observation per window, and reads each credential detail because only that route
+  carries `observed_usage.estimated_reference_cost_nano_usd`. Window identity comes from
+  `window_seconds` (`5h`/`7d`/`custom`/`unknown`), never from `id`/`label_key`:
+  `id: "primary", label_key: "session"` on a 604800-second window is reported as `7d` with
+  `label_conflicts_with_seconds`. Missing values stay `null`; a failed page, count
+  mismatch, cap or detail failure is reported as partial instead of complete. Cost is
+  per window in native nano-USD with coverage; 5h and 7d rows are never added, and
+  `billed_api_cost` is `not_derived`.
+* Collections: `gptload_credentials_list` and `gptload_groups_list` no longer report a
+  page of a multi-page collection as complete. They mark `partial`, set `truncated` when
+  later pages exist, state the page position and surface an upstream `page_size` that
+  differs from the request. A configured `limits.max_page_size` between 20/50/100 is
+  lowered to an accepted credential page size and below 20 is refused locally instead of
+  sending an invalid value upstream.
+* Quota history: `gptload_credential_quota_history` keeps the native
+  `used_basis_points` and adds `used_percent` plus per-window `window_kind` derived from
+  `window_seconds`, with a warning that basis points are hundredths of a percent.
+* Docs and the portable skill describe the full-inventory workflow, the home-widget
+  limitation, the window/label trap and the estimated-reference-cost versus billed-cost
+  distinction.
 * Compatibility: accept GPT Load `2.0.0-rc.68` as a second audited release
   (`eed3d7cb…`, 2026-11-27) alongside the transcribed rc.67 table. The control route
   table is byte-identical at both commits (93 routes), so this is an audit entry, not a

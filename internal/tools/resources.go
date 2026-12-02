@@ -208,7 +208,7 @@ func Register(s *mcp.Server, a *API) []string {
 	for _, fn := range []func(*mcp.Server, *API) []string{
 		RegisterGroups, RegisterCredentials, RegisterStages, RegisterAccessKeys,
 		RegisterModels, RegisterPrices, RegisterProxies, RegisterSettings,
-		RegisterInfo, RegisterLogs, RegisterReports, RegisterArtifacts,
+		RegisterInfo, RegisterSubscriptionQuota, RegisterLogs, RegisterReports, RegisterArtifacts,
 		RegisterChanges, RegisterClone,
 	} {
 		names = append(names, fn(s, a)...)

@@ -137,6 +137,11 @@ surfaces are pinned for `gptload_group_models_update` by
   * `gptload_route_matrix` therefore also requires `access_key_ids` (one or more):
     every matrix row is a real inspection, so a row without a key cannot exist.
 
+The credential collection route accepts exactly `page_size` 20, 50 and 100 and defaults
+to 50; the group collection accepts any value up to 100 and defaults to 20. The complete
+subscription quota read follows the returned `pagination.page_size` and `total_pages`
+instead of assuming a page size, and reports a mismatch rather than claiming completeness.
+
 Success envelopes from rc.67 carry `code: 0` (an integer), not the HTTP status.
 Error envelopes carry a string code such as `VALIDATION_FAILED`; the client rejects
 a string code in an HTTP 200 response as an envelope mismatch.
@@ -149,7 +154,7 @@ request header rules). This server forwards the nested `header_rules` document v
 the settings allowlist is top-level only, so no local validation strips or rejects
 `default`. Reads preserve it in `data` and in the settings fingerprint. Pinned by
 `internal/tools.TestSettingsForwardHeaderRulesDefault`; the control route table is
-unchanged at 93 entries and the tool set at 115 names.
+unchanged at 93 entries; the tool set is 116 names (the 115 existing names plus the additive `gptload_subscription_quota`).
 
 ## Priority normalization
 

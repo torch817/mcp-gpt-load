@@ -133,14 +133,14 @@ for compaction.
 
 `observer < operator < admin < secret-operator`. Destructive operations are `admin`,
 secret operations are `secret-operator`. `admin` is the minimum full-management role and
-can call 109 of the 115 advertised tools; `secret-operator` reaches all 115, including
+can call 109 of the 116 advertised tools; `secret-operator` reaches all 116, including
 the six reveal/export/oauth-complete tools. The supported activation fixture is
 `examples/config.secret-operator.example.json`; the shipped host config remains `admin`
 until a separate node operation changes it. `operator` cannot delete objects, change
 global settings (`gptload_settings_update`) or a group's channel, or delete access keys
 and prices — group settings updates (`gptload_group_settings_update`) are operator-scope.
 Tool listing is not role-filtered:
-the server advertises all 115 names and gates the call. Unknown upstream versions disable
+the server advertises all 116 names and gates the call. Unknown upstream versions disable
 every non-read effect. This is MCP-side authorization; it does not protect against someone
 who steals the `AUTH_KEY` and calls GPT Load directly.
 

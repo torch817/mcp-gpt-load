@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,54 @@ type Credential struct {
 	Secret string
 	Status string
 	Weight int
+	// Observation, when set, is the subscription quota observation served on
+	// the credential detail route (and, without observed usage, on the list).
+	// It is synthetic test data, never a real account.
+	Observation *Observation
+}
+
+// Observation is a synthetic subscription quota snapshot.
+type Observation struct {
+	State        string
+	ObservedAtMS int64
+	PlanName     string
+	PlanLevel    string
+	ResetCredits *int64
+	Windows      []ObservationWindow
+}
+
+type ObservationWindow struct {
+	SourceID    string
+	ID          string
+	Label       string
+	LabelKey    string
+	Scope       string
+	Unit        string
+	Seconds     *int64
+	Used        *float64
+	Limit       *float64
+	Remaining   *float64
+	Utilization *float64
+	ResetAtMS   *int64
+	State       string
+	IsPrimary   bool
+	Usage       *WindowUsage
+}
+
+// WindowUsage is the observed usage of one window. Only the credential detail
+// route carries it upstream, so the list fixture omits it too.
+type WindowUsage struct {
+	RequestCount    int64
+	InputTokens     int64
+	OutputTokens    int64
+	TotalTokens     int64
+	CostNano        string
+	DataComplete    bool
+	UsageComplete   bool
+	PricingComplete bool
+	Source          string
+	WindowStartMS   int64
+	WindowEndMS     int64
 }
 
 type Group struct {
@@ -110,8 +159,11 @@ type Server struct {
 	// FailReads makes the next N GETs on a path fail with 503.
 	FailReads map[string]int
 	Usage     *UsageFixture
-	dropMu    sync.Mutex
-	stageID   int
+	// HomeSubscriptionItems lists credential ids shown by the home widget
+	// fixture, in order. It is capped at four like the real endpoint.
+	HomeSubscriptionItems []uint64
+	dropMu                sync.Mutex
+	stageID               int
 }
 
 type UsageFixture struct {
@@ -315,7 +367,27 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	case path == "/home/statistics" && r.Method == "GET":
 		writeData(w, map[string]any{"requests": s.Usage.RequestCount})
 	case path == "/home/subscription-accounts" && r.Method == "GET":
-		writeData(w, map[string]any{"items": []any{}})
+		s.mu.Lock()
+		items := []any{}
+		for _, id := range s.HomeSubscriptionItems {
+			if len(items) >= 4 {
+				break
+			}
+			for _, g := range s.Groups {
+				c, ok := g.Credentials[id]
+				if !ok || g.ConnectionType != "subscription" {
+					continue
+				}
+				items = append(items, map[string]any{
+					"channel_id": g.ChannelID, "channel_name": g.Name, "group_id": g.ID, "group_count": 1,
+					"available_group_count": 1, "credential_key": "home-" + strconv.FormatUint(c.ID, 10),
+					"credential": credentialDocument(c, g, false),
+				})
+				break
+			}
+		}
+		s.mu.Unlock()
+		writeData(w, map[string]any{"observed_at_ms": time.Now().UnixMilli(), "items": items})
 	case path == "/groups/options" && r.Method == "GET":
 		writeData(w, map[string]any{"statuses": []string{"active", "disabled"}, "connection_types": []string{"api_key", "subscription"}, "sorts": []string{"recent", "status", "name", "credentials", "created"}})
 	case path == "/groups" && r.Method == "GET":
@@ -518,16 +590,31 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 		if search := q.Get("q"); search != "" && !strings.Contains(g.Name, search) {
 			continue
 		}
+		if ct := q.Get("connection_type"); ct != "" && ct != g.ConnectionType {
+			continue
+		}
+		if status := q.Get("status"); status != "" {
+			want := "available"
+			if !g.Enabled {
+				want = "disabled"
+			}
+			if status != want {
+				continue
+			}
+		}
 		items = append(items, map[string]any{"id": g.ID, "name": g.Name, "channel_id": g.ChannelID,
 			"connection_type": g.ConnectionType, "priority": g.Priority, "enabled": g.Enabled,
 			"credentials": len(g.Credentials)})
 	}
 	total := len(items)
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].(map[string]any)["id"].(uint64) < items[j].(map[string]any)["id"].(uint64)
+	})
 	s.mu.Unlock()
 	writeData(w, map[string]any{"observed_at_ms": time.Now().UnixMilli(),
 		"summary":    map[string]any{"total": total, "available": total, "unavailable": 0, "disabled": 0},
-		"items":      items,
-		"pagination": map[string]any{"page": page, "page_size": size, "total_items": total, "total_pages": 1}})
+		"items":      pageItems(items, page, size),
+		"pagination": pageMeta(page, size, total)})
 }
 
 func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request, path string, body []byte) {
@@ -616,18 +703,23 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request, path string
 		s.mu.Unlock()
 		writeData(w, groupModelsDocument(models))
 	case rest == "credentials" && r.Method == "GET":
+		page := atoiDefault(r.URL.Query().Get("page"), 1)
+		size := atoiDefault(r.URL.Query().Get("page_size"), 50)
+		if size != 20 && size != 50 && size != 100 {
+			writeErr(w, 400, "VALIDATION_FAILED", "page_size must be 20, 50 or 100")
+			return
+		}
 		s.mu.Lock()
 		items := []any{}
 		for _, c := range g.Credentials {
-			items = append(items, map[string]any{"credential_id": c.ID, "name": c.Name, "mask": c.Mask,
-				"configured_status": c.Status, "effective_status": c.Status, "weight": c.Weight, "connection_type": g.ConnectionType})
+			items = append(items, credentialDocument(c, g, false))
 		}
 		total := len(items)
 		s.mu.Unlock()
 		writeData(w, map[string]any{"observed_at_ms": time.Now().UnixMilli(),
 			"summary":    map[string]any{"total": total, "available": total, "cooldown": 0, "blacklisted": 0, "disabled": 0},
-			"items":      items,
-			"pagination": map[string]any{"page": 1, "page_size": 20, "total_items": total, "total_pages": 1}})
+			"items":      pageItems(items, page, size),
+			"pagination": pageMeta(page, size, total)})
 	case rest == "credentials/options" && r.Method == "GET":
 		writeData(w, map[string]any{"sort": []string{"priority", "newest"}, "proxy": []string{"inherit", "direct", "custom"}, "reset": []string{"available", "none", "unknown"}})
 	case rest == "credentials/download-all" && r.Method == "POST":
@@ -668,8 +760,8 @@ func (s *Server) handleCredential(w http.ResponseWriter, r *http.Request, g *Gro
 	action := strings.Join(parts[1:], "/")
 	switch {
 	case action == "" && r.Method == "GET":
-		writeData(w, map[string]any{"credential_id": c.ID, "name": c.Name, "mask": c.Mask, "configured_status": c.Status,
-			"effective_status": c.Status, "weight": c.Weight, "recovery": map[string]any{"mode": "automatic", "automatic": true}})
+		writeData(w, map[string]any{"credential": credentialDocument(c, g, true),
+			"observation": observationDocument(c)})
 	case action == "" && r.Method == "PUT":
 		var payload struct {
 			Name   *string `json:"name"`
@@ -716,6 +808,107 @@ func (s *Server) handleCredential(w http.ResponseWriter, r *http.Request, g *Gro
 	default:
 		writeErr(w, 404, "ROUTE_NOT_FOUND", "no such credential route")
 	}
+}
+
+// credentialDocument renders one credential. withUsage mirrors upstream: the
+// observed usage (and therefore the estimated reference cost) exists only on
+// the detail route, never in the collection.
+func credentialDocument(c *Credential, g *Group, withUsage bool) map[string]any {
+	doc := map[string]any{"credential_id": c.ID, "name": c.Name, "mask": c.Mask,
+		"configured_status": c.Status, "effective_status": c.Status, "weight": c.Weight,
+		"connection_type": g.ConnectionType, "secret_version": 1, "auth_state": "ready",
+		"recent_success_count": 0, "recent_failure_count": 0, "consecutive_failure_count": 0,
+		"model_cooldowns": []any{}, "account": map[string]any{"email_mask": "s***@example.test"},
+		"recovery": map[string]any{"mode": "automatic", "automatic": true}}
+	if c.Observation != nil && g.ConnectionType == "subscription" {
+		doc["observation"] = observationDocumentWithUsage(c, withUsage)
+	}
+	return doc
+}
+
+func observationDocument(c *Credential) map[string]any {
+	return observationDocumentWithUsage(c, true)
+}
+
+func observationDocumentWithUsage(c *Credential, withUsage bool) map[string]any {
+	obs := c.Observation
+	if obs == nil {
+		return map[string]any{"state": "unavailable"}
+	}
+	state := obs.State
+	if state == "" {
+		state = "fresh"
+	}
+	windows := []any{}
+	for _, window := range obs.Windows {
+		entry := map[string]any{"id": window.ID, "label": window.Label, "label_key": window.LabelKey,
+			"scope": window.Scope, "unit": window.Unit, "state": window.State}
+		if window.Seconds != nil {
+			entry["window_seconds"] = *window.Seconds
+		}
+		if window.Used != nil {
+			entry["used"] = *window.Used
+		}
+		if window.Limit != nil {
+			entry["limit"] = *window.Limit
+		}
+		if window.Remaining != nil {
+			entry["remaining"] = *window.Remaining
+		}
+		if window.Utilization != nil {
+			entry["utilization"] = *window.Utilization
+		}
+		if window.ResetAtMS != nil {
+			entry["reset_at_ms"] = *window.ResetAtMS
+		}
+		if window.IsPrimary {
+			entry["is_primary"] = true
+		}
+		if window.SourceID != "" {
+			entry["source_id"] = window.SourceID
+		}
+		if window.Usage != nil && withUsage {
+			entry["observed_usage"] = map[string]any{
+				"window_start_ms": window.Usage.WindowStartMS, "window_end_ms": window.Usage.WindowEndMS,
+				"source": window.Usage.Source, "data_complete": window.Usage.DataComplete,
+				"usage_complete": window.Usage.UsageComplete, "pricing_complete": window.Usage.PricingComplete,
+				"request_count": window.Usage.RequestCount, "input_tokens": window.Usage.InputTokens,
+				"output_tokens": window.Usage.OutputTokens, "total_tokens": window.Usage.TotalTokens,
+				"estimated_reference_cost_nano_usd": window.Usage.CostNano,
+			}
+		}
+		windows = append(windows, entry)
+	}
+	snapshot := map[string]any{"quota_windows": windows,
+		"plan_summary": map[string]any{"name": obs.PlanName, "level": obs.PlanLevel}}
+	if obs.ResetCredits != nil {
+		snapshot["reset_credits_available"] = *obs.ResetCredits
+	}
+	return map[string]any{"state": state, "snapshot": snapshot, "observation_version": 3,
+		"observed_at_ms": obs.ObservedAtMS}
+}
+
+func pageItems(items []any, page, size int) []any {
+	if page < 1 || size < 1 {
+		return []any{}
+	}
+	start := (page - 1) * size
+	if start >= len(items) {
+		return []any{}
+	}
+	end := start + size
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[start:end]
+}
+
+func pageMeta(page, size, total int) map[string]any {
+	pages := 0
+	if total > 0 && size > 0 {
+		pages = (total + size - 1) / size
+	}
+	return map[string]any{"page": page, "page_size": size, "total_items": total, "total_pages": pages}
 }
 
 func (s *Server) listAccessKeys(w http.ResponseWriter, r *http.Request) {
