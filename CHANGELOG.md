@@ -11,15 +11,31 @@
   a warning that points at the complete path.
 * New read-only `gptload_subscription_quota` (116th tool; the 115 existing names are
   unchanged): paginates every subscription group and credential, validates the returned
-  `page_size`/`total_items`/`total_pages`, deduplicates by `channel_id + mask`, merges the
-  newest observation per window, and reads each credential detail because only that route
-  carries `observed_usage.estimated_reference_cost_nano_usd`. Window identity comes from
+  `page_size`/`total_items`/`total_pages`, keeps one entry per proven `credential_id`,
+  merges only memberships of the same record, keeps the newest observation per window, and
+  reads each credential detail because only that route carries
+  `observed_usage.estimated_reference_cost_nano_usd`. Window identity comes from
   `window_seconds` (`5h`/`7d`/`custom`/`unknown`), never from `id`/`label_key`:
   `id: "primary", label_key: "session"` on a 604800-second window is reported as `7d` with
   `label_conflicts_with_seconds`. Missing values stay `null`; a failed page, count
   mismatch, cap or detail failure is reported as partial instead of complete. Cost is
   per window in native nano-USD with coverage; 5h and 7d rows are never added, and
   `billed_api_cost` is `not_derived`.
+* Quota identity repair: `gptload_subscription_quota` no longer deduplicates by
+  `channel_id + mask`. A mask is a display value, not an identity: two distinct credential
+  records that share one were merged, collapsing 12 records to 11, dropping the newer
+  window's reference cost (10300 → 10200) and still claiming complete. Records are now
+  keyed by `credential_id`; a shared mask is reported as `identity_ambiguity` with
+  `same_display_as_credential_ids` and bounded possible-account counts, and a record
+  without an id makes `distinct_record_count_exact: false` and is counted in
+  `unverified_identity_records`. Per-window cost keeps the exact sum over credential
+  records (`aggregation_basis: credential_records`), marks `exact: false` when identity is
+  ambiguous, and adds `distinct_account_lower_bound_nano_usd`; it never presents the
+  record sum as an exact distinct-account total. At `max_credentials` the payload no longer
+  reports the unread remainder of the current group as the omitted total:
+  `omitted_credentials` is `null` with `omitted_credentials_lower_bound`, `unread_groups`
+  and `omitted_credentials_complete: false`, and no page is read past the cap. The tool
+  payload still carries no e-mail, mask or proxy.
 * Collections: `gptload_credentials_list` and `gptload_groups_list` no longer report a
   page of a multi-page collection as complete. They mark `partial`, set `truncated` when
   later pages exist, state the page position and surface an upstream `page_size` that

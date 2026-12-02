@@ -317,11 +317,24 @@ remain.
    accepted one, below 20 it is refused locally);
 3. one `GET /api/groups/:id/credentials/:credential_id` per credential, because only the
    detail route populates `observed_usage.estimated_reference_cost_nano_usd`;
-4. dedupe by `channel_id + mask`, keep the newest observation per window, and roll up
-   accounts.
+4. keep one entry per `credential_id` (the record id the collection route returns;
+   this is the only proven identity), retain both group memberships when the same id is
+   listed twice, keep the newest observation per window, and roll up credential records.
 
 What the payload guarantees:
 
+- **Identity is `credential_id`, never a display mask.** The read routes expose the
+  credential record id (the global primary key of the credentials table) and a redacted
+  display mask. Two different records can share a mask, so equal masks are never merged.
+  When two records do share one, `identity_ambiguity` is `true`, both stay in `accounts`,
+  `same_display_as_credential_ids` names the pair, and the possible upstream-account count
+  is bounded (`distinct_accounts_lower_bound`..`upper_bound`); the published count stays
+  `credential_records`, and no exact distinct-account count is claimed. A record without a
+  `credential_id` is kept separate and counted in `unverified_identity_records`, which
+  makes `distinct_record_count_exact: false`. The routes expose no upstream-account
+  fingerprint, so the tool does not invent one. `inventory.complete` still means every
+  page was read; the envelope's `partial` also turns true when identity is ambiguous or a
+  record has no id, because the account aggregate is then bounded rather than exact.
 - **Window identity is `window_seconds`.** rc.67 derives `label_key` from the wire field
   name, so a 604800-second window can arrive as `id: "primary", label_key: "session"`;
   `is_primary` means "most utilized window", not "the five-hour window". The upstream ids
@@ -333,16 +346,24 @@ What the payload guarantees:
 - **Completeness is proven, not assumed.** Every page is counted; a failed page, a
   `total_items` that differs from the collected count, the `max_credentials` cap or an
   unread group marks the inventory incomplete and names the reason. A failed detail read
-  keeps the percentage inventory complete but marks cost coverage incomplete.
+  keeps the percentage inventory complete but marks cost coverage incomplete. At
+  `max_credentials` the payload never presents the unread remainder of the current group
+  as the total: `omitted_credentials` is `null`, `omitted_credentials_complete` is `false`,
+  `omitted_credentials_lower_bound` is the known remainder, and `unread_groups` names the
+  groups that were not read at all. No page is fetched past the cap just to size them.
 - **Percentages are percentage points.** The per-window rollup sums `used_percent`
-  across accounts and reports `coverage_ratio`; it never converts to tokens and never
-  claims every account has equal capacity.
+  across credential records and reports `coverage_ratio`; it never converts to tokens and
+  never claims every account has equal capacity.
 - **Cost is per window and is not a bill.** `estimated_reference_cost_nano_usd` is the
   integer nano-USD value GPT Load prices the window's full-hour usage at from its model
   price table, with `data_complete`, `usage_complete` and `pricing_complete`. A 5h and a
   7d window cover the same traffic, so the rows are separate and must not be added
   together. `billed_api_cost` says `not_derived`: subscription quota is not billed, and
-  `/api/usage` estimates use the same price table rather than an invoice.
+  `/api/usage` estimates use the same price table rather than an invoice. The per-window
+  sum is over credential records and says so (`aggregation_basis: credential_records`);
+  when identity is ambiguous the row has `exact: false` and a
+  `distinct_account_lower_bound_nano_usd`, so the total is not presented as an exact
+  distinct-account figure.
 
 ## Safety model
 

@@ -15,9 +15,13 @@ package tools
 //     ("primary"/"secondary") or label_key, which can contradict the duration;
 //   - an absent window/used/remaining value stays absent (null), never zero;
 //   - a complete claim needs a clean read of every page and a count match;
+//   - account identity is credential_id, the record id the read routes return
+//     (the global primary key of the credentials table). A display mask is
+//     not identity: two records can share one, so a collision is reported as
+//     identity ambiguity with aggregate bounds, never merged silently;
 //   - costs are per window and never summed across overlapping windows;
-//   - the payload carries ids, masks and status only: no e-mail, proxy or
-//     account payload.
+//   - the payload carries ids, statuses and an opaque account key only: no
+//     e-mail, mask, proxy or account payload.
 
 import (
 	"context"
@@ -28,6 +32,7 @@ import (
 	"math"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -264,13 +269,29 @@ func maxInt64(a, b int64) int64 {
 	return b
 }
 
-// accountKeyFor derives a stable non-secret account identity from the channel
-// and the credential mask. The mask is the only identity the documented read
-// routes expose; two different secrets that share a mask would merge here, so
-// the credential ids are always returned for audit.
-func accountKeyFor(channelID, mask string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(channelID)) + "\x00" + mask))
+// accountKeyForCredential derives the opaque account key from the credential
+// record id. credential_id is the primary key the read routes return; a display
+// mask is never used as identity because two records can share one.
+func accountKeyForCredential(credentialID uint64) string {
+	sum := sha256.Sum256([]byte("credential_id\x00" + strconv.FormatUint(credentialID, 10)))
 	return hex.EncodeToString(sum[:8])
+}
+
+// accountKeyForUnverified keeps a record whose credential_id is absent separate
+// from every other record. It is not an identity claim; it only prevents an
+// accidental merge of unknown records.
+func accountKeyForUnverified(groupID uint64, seq int) string {
+	sum := sha256.Sum256([]byte("unverified\x00" + strconv.FormatUint(groupID, 10) + "\x00" + strconv.Itoa(seq)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// maskDisplayKey is an audit key for a display collision only. It is never an
+// account identity and is not emitted.
+func maskDisplayKey(channelID, mask string) string {
+	if strings.TrimSpace(mask) == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(channelID)) + "\x00" + strings.TrimSpace(mask)
 }
 
 // --- complete inventory ------------------------------------------------------
@@ -284,32 +305,54 @@ type SubscriptionQuotaIn struct {
 }
 
 type SubscriptionQuotaInventory struct {
-	Complete                    bool     `json:"complete"`
-	PartialReasons              []string `json:"partial_reasons,omitempty"`
-	SubscriptionGroups          int64    `json:"subscription_groups"`
-	SubscriptionGroupsRead      int      `json:"subscription_groups_read"`
-	GroupsTruncated             bool     `json:"groups_truncated,omitempty"`
-	ExcludedGroupIDs            []uint64 `json:"excluded_group_ids,omitempty"`
-	CredentialsObserved         int      `json:"credentials_observed"`
-	AccountsDeduplicated        int      `json:"accounts_deduplicated"`
-	CredentialsTruncated        bool     `json:"credentials_truncated,omitempty"`
-	OmittedCredentials          int      `json:"omitted_credentials,omitempty"`
-	CredentialPagesRead         int      `json:"credential_pages_read"`
-	EffectiveCredentialPageSize int      `json:"effective_credential_page_size,omitempty"`
-	PageSizeMismatches          []string `json:"page_size_mismatches,omitempty"`
-	FailedReads                 []string `json:"failed_reads,omitempty"`
-	CountMismatches             []string `json:"count_mismatches,omitempty"`
-	CostComplete                bool     `json:"cost_complete"`
-	CostPartialReasons          []string `json:"cost_partial_reasons,omitempty"`
-	IdentitySource              string   `json:"identity_source"`
+	Complete                     bool     `json:"complete"`
+	PartialReasons               []string `json:"partial_reasons,omitempty"`
+	SubscriptionGroups           int64    `json:"subscription_groups"`
+	SubscriptionGroupsRead       int      `json:"subscription_groups_read"`
+	GroupsTruncated              bool     `json:"groups_truncated,omitempty"`
+	ExcludedGroupIDs             []uint64 `json:"excluded_group_ids,omitempty"`
+	CredentialsObserved          int      `json:"credentials_observed"`
+	ObservedMemberships          int      `json:"observed_memberships"`
+	CredentialRecords            int      `json:"credential_records"`
+	AccountsDeduplicated         int      `json:"accounts_deduplicated"`
+	IdentitySource               string   `json:"identity_source"`
+	IdentityBasis                string   `json:"identity_basis"`
+	IdentityAmbiguity            bool     `json:"identity_ambiguity"`
+	IdentityAmbiguityClusters    int      `json:"identity_ambiguity_clusters"`
+	IdentityAmbiguityRecords     int      `json:"identity_ambiguity_records"`
+	DistinctRecordCountExact     bool     `json:"distinct_record_count_exact"`
+	DistinctAccountsLowerBound   *int     `json:"distinct_accounts_lower_bound"`
+	DistinctAccountsUpperBound   *int     `json:"distinct_accounts_upper_bound"`
+	UnverifiedIdentityRecords    int      `json:"unverified_identity_records"`
+	AccountIdentityNotes         []string `json:"account_identity_notes,omitempty"`
+	CredentialsTruncated         bool     `json:"credentials_truncated"`
+	OmittedCredentials           *int     `json:"omitted_credentials"`
+	OmittedCredentialsLowerBound int      `json:"omitted_credentials_lower_bound"`
+	OmittedCredentialsComplete   bool     `json:"omitted_credentials_complete"`
+	UnreadGroups                 int      `json:"unread_groups"`
+	UnreadGroupIDs               []uint64 `json:"unread_group_ids,omitempty"`
+	CredentialPagesRead          int      `json:"credential_pages_read"`
+	EffectiveCredentialPageSize  int      `json:"effective_credential_page_size,omitempty"`
+	PageSizeMismatches           []string `json:"page_size_mismatches,omitempty"`
+	FailedReads                  []string `json:"failed_reads,omitempty"`
+	CountMismatches              []string `json:"count_mismatches,omitempty"`
+	CostComplete                 bool     `json:"cost_complete"`
+	CostPartialReasons           []string `json:"cost_partial_reasons,omitempty"`
 }
 
-// QuotaAccount is one deduplicated subscription account.
+// QuotaAccount is one distinct credential record. Records are never merged by
+// display mask; only a shared credential_id is a proven identity. When two
+// records share a mask the upstream-account relation is unknown, so both stay
+// listed and the aggregate is bounded.
 type QuotaAccount struct {
 	AccountKey             string            `json:"account_key"`
 	ChannelID              string            `json:"channel_id"`
 	CredentialIDs          []uint64          `json:"credential_ids"`
 	GroupIDs               []uint64          `json:"group_ids"`
+	IdentityVerified       bool              `json:"identity_verified"`
+	IdentityAmbiguous      bool              `json:"identity_ambiguous,omitempty"`
+	SameDisplayAs          []uint64          `json:"same_display_as_credential_ids,omitempty"`
+	SameDisplayCount       int               `json:"same_display_count,omitempty"`
 	PlanName               string            `json:"plan_name,omitempty"`
 	PlanLevel              string            `json:"plan_level,omitempty"`
 	ConfiguredStatuses     map[string]int    `json:"configured_statuses"`
@@ -325,14 +368,17 @@ type QuotaAccount struct {
 	ResetCreditsConflict   bool              `json:"reset_credits_conflict,omitempty"`
 	Windows                []QuotaWindowView `json:"windows"`
 	Warnings               []string          `json:"warnings,omitempty"`
+
+	maskCluster string // unexported: display-collision audit key, never emitted
 }
 
-// QuotaWindowAggregate is a per-duration rollup across accounts.
+// QuotaWindowAggregate is a per-duration rollup across credential records.
 type QuotaWindowAggregate struct {
 	WindowSeconds                 *int64   `json:"window_seconds"`
 	WindowKind                    string   `json:"window_kind"`
 	PeriodLabel                   string   `json:"period_label,omitempty"`
 	AccountsTotal                 int      `json:"accounts_total"`
+	AccountsBasis                 string   `json:"accounts_basis"`
 	AccountsWithUsed              int      `json:"accounts_with_used"`
 	Coverage                      float64  `json:"coverage_ratio"`
 	UsedPercentagePointsSum       *float64 `json:"used_percentage_points_sum"`
@@ -343,6 +389,8 @@ type QuotaWindowAggregate struct {
 	CostCoverage                  float64  `json:"cost_coverage_ratio"`
 	EstimatedReferenceCostNanoUSD string   `json:"estimated_reference_cost_nano_usd"`
 	CostIsLowerBound              bool     `json:"cost_is_lower_bound"`
+	IdentityAmbiguity             bool     `json:"identity_ambiguity,omitempty"`
+	DistinctAccountsLowerBound    *int     `json:"distinct_accounts_lower_bound,omitempty"`
 	LabelMismatchAccounts         int      `json:"label_mismatch_accounts,omitempty"`
 	Note                          string   `json:"note"`
 }
@@ -350,24 +398,34 @@ type QuotaWindowAggregate struct {
 // SubscriptionCostEstimate keeps the native estimate unit and its provenance
 // next to the coverage it has.
 type SubscriptionCostEstimate struct {
-	Requested     bool              `json:"requested"`
-	Unit          string            `json:"unit"`
-	Currency      string            `json:"currency"`
-	Basis         string            `json:"basis"`
-	Provenance    string            `json:"provenance"`
-	BilledAPICost string            `json:"billed_api_cost"`
-	ByWindow      []QuotaWindowCost `json:"by_window,omitempty"`
-	Note          string            `json:"note"`
+	Requested         bool              `json:"requested"`
+	Unit              string            `json:"unit"`
+	Currency          string            `json:"currency"`
+	Basis             string            `json:"basis"`
+	AggregationBasis  string            `json:"aggregation_basis"`
+	IdentityAmbiguity bool              `json:"identity_ambiguity"`
+	Provenance        string            `json:"provenance"`
+	BilledAPICost     string            `json:"billed_api_cost"`
+	ByWindow          []QuotaWindowCost `json:"by_window,omitempty"`
+	Note              string            `json:"note"`
 }
 
+// QuotaWindowCost is the reference-cost rollup for one window duration.
+// estimated_reference_cost_nano_usd is the sum over credential records; when
+// identity is ambiguous the distinct-account value is only bounded, so exact
+// stays false and the lower bound is reported next to it.
 type QuotaWindowCost struct {
-	WindowSeconds                 *int64 `json:"window_seconds"`
-	WindowKind                    string `json:"window_kind"`
-	AccountsWithUsed              int    `json:"accounts_with_used"`
-	AccountsWithCost              int    `json:"accounts_with_cost"`
-	PricingCompleteAccounts       int    `json:"pricing_complete_accounts"`
-	EstimatedReferenceCostNanoUSD string `json:"estimated_reference_cost_nano_usd"`
-	LowerBound                    bool   `json:"lower_bound"`
+	WindowSeconds                    *int64  `json:"window_seconds"`
+	WindowKind                       string  `json:"window_kind"`
+	AggregationBasis                 string  `json:"aggregation_basis"`
+	AccountsWithUsed                 int     `json:"accounts_with_used"`
+	AccountsWithCost                 int     `json:"accounts_with_cost"`
+	PricingCompleteAccounts          int     `json:"pricing_complete_accounts"`
+	EstimatedReferenceCostNanoUSD    string  `json:"estimated_reference_cost_nano_usd"`
+	LowerBound                       bool    `json:"lower_bound"`
+	IdentityAmbiguity                bool    `json:"identity_ambiguity"`
+	Exact                            bool    `json:"exact"`
+	DistinctAccountLowerBoundNanoUSD *string `json:"distinct_account_lower_bound_nano_usd,omitempty"`
 }
 
 type SubscriptionQuotaOut struct {
@@ -408,12 +466,30 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 		return Envelope{}, err
 	}
 	inv.EffectiveCredentialPageSize = pageSize
-	inv.IdentitySource = "channel_id+mask"
+	inv.IdentitySource = "credential_id"
+	inv.IdentityBasis = "credential_id is the credential record id returned by the collection route (the global primary key of the credentials table). The read routes expose no upstream-account fingerprint, so a display mask is not treated as identity; the count is therefore a count of credential records, and a shared display mask is the only detectable duplicate signal."
+	inv.OmittedCredentials = intPtr(0)
+	inv.OmittedCredentialsComplete = true
 
 	var members []quotaMember
-	for _, g := range groups {
+	memberSeq := 0
+	truncated := false
+	for gi, g := range groups {
+		if len(members) >= maxCreds {
+			truncated = true
+			inv.CredentialsTruncated = true
+			inv.OmittedCredentials = nil
+			inv.OmittedCredentialsComplete = false
+			inv.UnreadGroups = len(groups) - gi
+			for _, later := range groups[gi:] {
+				inv.UnreadGroupIDs = append(inv.UnreadGroupIDs, later.ID)
+			}
+			inv.addPartial(fmt.Sprintf("max_credentials=%d reached before group %d; %d subscription group(s) and their credential records were not read, so the total omitted is unknown (lower bound 0)", maxCreds, g.ID, inv.UnreadGroups))
+			break
+		}
 		page := 1
-		groupItems := 0
+		groupExamined := 0
+		groupTotal := int64(-1)
 		for {
 			q := pageQuery(page, pageSize, 0, nil)
 			env, rerr := a.read(ctx, in.InstanceID, "control.group-credentials.list",
@@ -442,15 +518,19 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 				break
 			}
 			inv.CredentialPagesRead++
+			if coll.Pagination.TotalItems > 0 {
+				groupTotal = coll.Pagination.TotalItems
+			}
 			if coll.Pagination.PageSize > 0 && int(coll.Pagination.PageSize) != pageSize {
 				inv.PageSizeMismatches = appendUnique(inv.PageSizeMismatches,
 					fmt.Sprintf("group %d page %d: requested %d, upstream reported %d", g.ID, page, pageSize, coll.Pagination.PageSize))
 			}
 			for _, item := range coll.Items {
 				if len(members) >= maxCreds {
-					inv.CredentialsTruncated = true
+					truncated = true
 					break
 				}
+				groupExamined++
 				if item.ConnectionType != "" && item.ConnectionType != "subscription" {
 					continue
 				}
@@ -460,36 +540,48 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 				}
 				members = append(members, quotaMember{
 					groupID: g.ID, channelID: g.ChannelID, credentialID: item.CredentialID,
-					mask:   item.Mask,
+					mask: item.Mask, memberSeq: memberSeq,
 					status: item.EffectiveStatus, configuredStatus: item.ConfiguredStatus, authState: item.AuthState,
 					cooldown: item.CooldownUntilMS, observation: obs,
 				})
-				groupItems++
+				memberSeq++
 			}
 			inv.CredentialsObserved = len(members)
-			if inv.CredentialsTruncated {
-				if coll.Pagination.TotalItems > 0 {
-					inv.OmittedCredentials += int(coll.Pagination.TotalItems) - groupItems
-				}
-				inv.addPartial(fmt.Sprintf("max_credentials=%d reached; the rest of group %d and any later groups were not read", maxCreds, g.ID))
+			if truncated {
 				break
 			}
 			if coll.Pagination.TotalPages <= 0 || page >= int(coll.Pagination.TotalPages) {
-				if coll.Pagination.TotalItems > 0 && int64(groupItems) != coll.Pagination.TotalItems {
+				if coll.Pagination.TotalItems > 0 && int64(groupExamined) != coll.Pagination.TotalItems {
 					inv.CountMismatches = appendUnique(inv.CountMismatches,
-						fmt.Sprintf("group %d: collected %d of %d upstream items", g.ID, groupItems, coll.Pagination.TotalItems))
+						fmt.Sprintf("group %d: collected %d of %d upstream items", g.ID, groupExamined, coll.Pagination.TotalItems))
 					inv.addPartial("credential count mismatch in group " + itoa64(int64(g.ID)))
 				}
 				break
 			}
 			page++
 		}
-		if inv.CredentialsTruncated {
+		if truncated {
+			inv.CredentialsTruncated = true
+			inv.OmittedCredentials = nil
+			inv.OmittedCredentialsComplete = false
+			unread := 0
+			if groupTotal > 0 {
+				unread = int(groupTotal) - groupExamined
+				if unread < 0 {
+					unread = 0
+				}
+			}
+			inv.OmittedCredentialsLowerBound = unread
+			inv.UnreadGroups = len(groups) - gi - 1
+			for _, later := range groups[gi+1:] {
+				inv.UnreadGroupIDs = append(inv.UnreadGroupIDs, later.ID)
+			}
+			inv.addPartial(fmt.Sprintf("max_credentials=%d reached inside group %d: %d record(s) in that group were not read and %d later subscription group(s) were not read, so the total omitted is unknown (lower bound %d)", maxCreds, g.ID, unread, inv.UnreadGroups, unread))
 			break
 		}
 	}
 	inv.CredentialsObserved = len(members)
-	inv.AccountsDeduplicated = countAccounts(members)
+	inv.ObservedMemberships = len(members)
 
 	// Detailed reads carry the estimated reference cost; the collection route
 	// does not. They are read only when cost was requested.
@@ -523,32 +615,58 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 	}
 
 	accounts := buildQuotaAccounts(members, now)
+	inv.CredentialRecords = len(accounts)
+	inv.AccountsDeduplicated = len(accounts)
+	for _, account := range accounts {
+		if !account.IdentityVerified {
+			inv.UnverifiedIdentityRecords++
+		}
+	}
+	inv.IdentityAmbiguityClusters, inv.IdentityAmbiguityRecords = markIdentityAmbiguity(accounts)
+	inv.IdentityAmbiguity = inv.IdentityAmbiguityClusters > 0
+	inv.DistinctRecordCountExact = inv.UnverifiedIdentityRecords == 0
+	if inv.UnverifiedIdentityRecords > 0 {
+		inv.addIdentityNote("some credential records have no credential_id, so the record count and the distinct-account count are unproven")
+	} else if inv.IdentityAmbiguityClusters > 0 {
+		lower := len(accounts) - inv.IdentityAmbiguityRecords + inv.IdentityAmbiguityClusters
+		inv.DistinctAccountsLowerBound = intPtr(lower)
+		inv.DistinctAccountsUpperBound = intPtr(len(accounts))
+		inv.addIdentityNote(fmt.Sprintf("%d credential record(s) in %d group(s) share a display mask; the read API exposes no upstream-account fingerprint, so the possible upstream-account count and cost are bounded (%d..%d), not exact", inv.IdentityAmbiguityRecords, inv.IdentityAmbiguityClusters, lower, len(accounts)))
+	}
+
 	out := SubscriptionQuotaOut{
 		ObservedAtMS: observedAt(accounts, now),
 		Inventory:    inv,
 		Accounts:     accounts,
 		Windows:      aggregateQuotaWindows(accounts),
-		Cost:         costEstimate(accounts, includeCost),
+		Cost:         costEstimate(accounts, includeCost, inv.IdentityAmbiguity),
 		Notes: []string{
 			"window identity is window_seconds; upstream id/label_key are reported but never used as a duration",
-			"used percent is percentage points of that window's limit; the rollup sums percentage points across accounts and is not a token count or an equal-capacity claim",
+			"used percent is percentage points of that window's limit; the rollup sums percentage points across credential records and is not a token count or an equal-capacity claim",
+			"account identity is credential_id (the record id); a display mask is never identity, and shared masks are reported as identity ambiguity with bounds instead of being merged",
 			"estimated reference cost is what GPT Load prices the observed usage at from its model price table; it is not a provider invoice or a billed API charge",
 			"overlapping windows (for example 5h and 7d on the same account) cover the same traffic; the cost of two windows must not be added together",
+			"the per-window cost sum is over credential records; when identity_ambiguity is true the distinct-account value is only bounded by distinct_account_lower_bound_nano_usd, so exact is false",
 		},
 	}
 	env := Envelope{
-		InstanceID:   instanceOf(a, in.InstanceID),
-		Operation:    "control.groups.list+control.group-credentials.list+control.group-credentials.detail",
-		ObservedAt:   now.Format(time.RFC3339Nano),
-		Provenance:   "native_api+composed",
-		Effect:       string(compat.EffectRead),
-		Completeness: &Completeness{Scope: "subscription_quota", Records: int64(len(accounts)), Partial: !inv.Complete || !inv.CostComplete},
+		InstanceID: instanceOf(a, in.InstanceID),
+		Operation:  "control.groups.list+control.group-credentials.list+control.group-credentials.detail",
+		ObservedAt: now.Format(time.RFC3339Nano),
+		Provenance: "native_api+composed",
+		Effect:     string(compat.EffectRead),
+		Completeness: &Completeness{Scope: "subscription_quota", Records: int64(len(accounts)),
+			Partial:   !inv.Complete || !inv.CostComplete || inv.IdentityAmbiguity || inv.UnverifiedIdentityRecords > 0,
+			Truncated: inv.CredentialsTruncated || inv.GroupsTruncated},
 	}
 	if inv.PartialReasons != nil {
 		env.Completeness.DataQuality = append(env.Completeness.DataQuality, inv.PartialReasons...)
 	}
 	if inv.CostPartialReasons != nil {
 		env.Completeness.DataQuality = append(env.Completeness.DataQuality, inv.CostPartialReasons...)
+	}
+	if inv.AccountIdentityNotes != nil {
+		env.Completeness.DataQuality = append(env.Completeness.DataQuality, inv.AccountIdentityNotes...)
 	}
 	env.SetData(mustJSON(out))
 	return env, nil
@@ -585,6 +703,10 @@ func (inv *SubscriptionQuotaInventory) addPartial(reason string) {
 func (inv *SubscriptionQuotaInventory) addCostPartial(reason string) {
 	inv.CostComplete = false
 	inv.CostPartialReasons = appendUnique(inv.CostPartialReasons, reason)
+}
+
+func (inv *SubscriptionQuotaInventory) addIdentityNote(note string) {
+	inv.AccountIdentityNotes = appendUnique(inv.AccountIdentityNotes, note)
 }
 
 func appendUnique(list []string, value string) []string {
@@ -695,12 +817,15 @@ type quotaGroupRef struct {
 	Enabled   bool
 }
 
-// buildQuotaAccounts deduplicates members by channel+mask and merges windows.
+// buildQuotaAccounts keeps one entry per proven credential record and merges
+// only memberships that share a credential_id. A display-mask collision is
+// marked as identity ambiguity, never merged.
 type quotaMember struct {
 	groupID          uint64
 	channelID        string
 	credentialID     uint64
 	mask             string
+	memberSeq        int
 	status           string
 	configuredStatus string
 	authState        string
@@ -715,11 +840,17 @@ func buildQuotaAccounts(members []quotaMember, now time.Time) []QuotaAccount {
 	windowPick := map[string]map[string]observationWindow{} // account -> window key -> window
 	windowPickAt := map[string]map[string]int64{}
 	for _, m := range members {
-		key := accountKeyFor(m.channelID, m.mask)
+		key := ""
+		if m.credentialID != 0 {
+			key = accountKeyForCredential(m.credentialID)
+		} else {
+			key = accountKeyForUnverified(m.groupID, m.memberSeq)
+		}
 		account := byKey[key]
 		if account == nil {
 			account = &QuotaAccount{
 				AccountKey: key, ChannelID: m.channelID,
+				IdentityVerified:   m.credentialID != 0,
 				ConfiguredStatuses: map[string]int{}, EffectiveStatuses: map[string]int{},
 				AuthStates: map[string]int{}, ObservationStates: map[string]int{},
 				ResetCreditsAvailable: nil, Warnings: []string{},
@@ -728,6 +859,16 @@ func buildQuotaAccounts(members []quotaMember, now time.Time) []QuotaAccount {
 			order = append(order, key)
 			windowPick[key] = map[string]observationWindow{}
 			windowPickAt[key] = map[string]int64{}
+		}
+		if account.maskCluster == "" {
+			account.maskCluster = maskDisplayKey(m.channelID, m.mask)
+		} else if display := maskDisplayKey(m.channelID, m.mask); display != "" && display != account.maskCluster {
+			account.Warnings = appendUnique(account.Warnings,
+				"group memberships report different display masks for the same credential_id; the display is not a stable identity and the first one is used only for collision audit")
+		}
+		if !account.IdentityVerified {
+			account.Warnings = appendUnique(account.Warnings,
+				"the collection route returned no credential_id for this record; it is kept separate, but its identity is unproven")
 		}
 		account.CredentialIDs = appendUniqueUint(account.CredentialIDs, m.credentialID)
 		account.GroupIDs = appendUniqueUint(account.GroupIDs, m.groupID)
@@ -835,13 +976,59 @@ func windowKey(w observationWindow) string {
 	}, "|")
 }
 
-func countAccounts(members []quotaMember) int {
-	keys := map[string]struct{}{}
-	for _, m := range members {
-		keys[accountKeyFor(m.channelID, m.mask)] = struct{}{}
+// markIdentityAmbiguity flags accounts that share a display mask with a
+// different credential record. Mask equality is not identity, so it cannot
+// merge records; it only makes the distinct-upstream-account relation unknown.
+// It returns the number of collision clusters and the number of records in
+// them, and appends an audit trail of ids (never the mask itself).
+func markIdentityAmbiguity(accounts []QuotaAccount) (clusters, records int) {
+	byCluster := map[string][]int{}
+	for i := range accounts {
+		key := accounts[i].maskCluster
+		if key == "" {
+			continue
+		}
+		byCluster[key] = append(byCluster[key], i)
 	}
-	return len(keys)
+	for _, idxs := range byCluster {
+		if len(idxs) < 2 {
+			continue
+		}
+		clusters++
+		records += len(idxs)
+		var allIDs []uint64
+		for _, i := range idxs {
+			allIDs = append(allIDs, accounts[i].CredentialIDs...)
+		}
+		sort.Slice(allIDs, func(i, j int) bool { return allIDs[i] < allIDs[j] })
+		for _, i := range idxs {
+			accounts[i].IdentityAmbiguous = true
+			accounts[i].SameDisplayCount = len(idxs) - 1
+			var others []uint64
+			for _, id := range allIDs {
+				if id == 0 || containsUint(accounts[i].CredentialIDs, id) {
+					continue
+				}
+				others = appendUniqueUint(others, id)
+			}
+			accounts[i].SameDisplayAs = others
+			accounts[i].Warnings = appendUnique(accounts[i].Warnings,
+				"another credential record shares this display mask; the read API exposes no upstream-account fingerprint, so the two records may be one account duplicated across groups or two accounts that mask identically. The account count and the cost aggregate are bounded, not exact")
+		}
+	}
+	return clusters, records
 }
+
+func containsUint(list []uint64, value uint64) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+
+func intPtr(v int) *int { return &v }
 
 // preferWindow keeps the newest observation; between equally fresh ones it
 // prefers the copy that carries observed usage (cost) and complete pricing.
@@ -871,11 +1058,14 @@ func appendUniqueUint(list []uint64, value uint64) []uint64 {
 // different durations are separate rows and are never combined.
 func aggregateQuotaWindows(accounts []QuotaAccount) []QuotaWindowAggregate {
 	type bucket struct {
-		agg      QuotaWindowAggregate
-		cost     *big.Int
-		complete int
-		withCost int
-		lower    bool
+		agg               QuotaWindowAggregate
+		cost              *big.Int
+		complete          int
+		withCost          int
+		lower             bool
+		windowRecords     int
+		ambiguousRecords  int
+		ambiguousClusters map[string]struct{}
 	}
 	buckets := map[string]*bucket{}
 	order := []string{}
@@ -886,10 +1076,16 @@ func aggregateQuotaWindows(accounts []QuotaAccount) []QuotaWindowAggregate {
 			if !ok {
 				b = &bucket{agg: QuotaWindowAggregate{
 					WindowSeconds: w.WindowSeconds, WindowKind: w.WindowKind, PeriodLabel: w.PeriodLabel,
-					AccountsTotal: len(accounts), EstimatedReferenceCostNanoUSD: "0",
-				}, cost: big.NewInt(0)}
+					AccountsTotal: len(accounts), AccountsBasis: "credential_records",
+					EstimatedReferenceCostNanoUSD: "0",
+				}, cost: big.NewInt(0), ambiguousClusters: map[string]struct{}{}}
 				buckets[key] = b
 				order = append(order, key)
+			}
+			b.windowRecords++
+			if account.IdentityAmbiguous {
+				b.ambiguousRecords++
+				b.ambiguousClusters[account.maskCluster] = struct{}{}
 			}
 			if w.UsedPercent != nil {
 				b.agg.AccountsWithUsed++
@@ -935,7 +1131,12 @@ func aggregateQuotaWindows(accounts []QuotaAccount) []QuotaWindowAggregate {
 		// A window that has a known usage but no cost is a cost gap; an account
 		// that simply has no such window is not.
 		b.agg.CostIsLowerBound = b.lower || b.agg.AccountsWithCost < b.agg.AccountsWithUsed
-		b.agg.Note = "sum of used percentage points over accounts with a known value; each account's window is an independent percentage scale, not tokens and not an equal-capacity claim. Cost sums distinct accounts only; do not add different window durations together"
+		if b.ambiguousRecords > 0 {
+			b.agg.IdentityAmbiguity = true
+			lower := b.windowRecords - b.ambiguousRecords + len(b.ambiguousClusters)
+			b.agg.DistinctAccountsLowerBound = intPtr(lower)
+		}
+		b.agg.Note = "sum of used percentage points over credential records with a known value; each record's window is an independent percentage scale, not tokens and not an equal-capacity claim. Cost sums distinct records only; do not add different window durations together. When identity_ambiguity is true the record count is not a proven distinct-account count"
 		out = append(out, b.agg)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -960,22 +1161,30 @@ func windowKeyFromView(w QuotaWindowView) string {
 	}, "|")
 }
 
-// costEstimate separates the native estimate from any billed API cost.
-func costEstimate(accounts []QuotaAccount, requested bool) SubscriptionCostEstimate {
+// costEstimate separates the native estimate from any billed API cost. The
+// per-window sum is over credential records. When two records share a display
+// mask the distinct-account value can be lower, so the row reports a lower
+// bound and exact=false instead of claiming an unprovable exact total.
+func costEstimate(accounts []QuotaAccount, requested, identityAmbiguity bool) SubscriptionCostEstimate {
 	out := SubscriptionCostEstimate{
 		Requested: requested, Unit: "nano_usd", Currency: "USD",
-		Basis:         "estimated_reference_cost",
-		Provenance:    "GPT Load quota observation: observed_usage.estimated_reference_cost_nano_usd, priced from the configured model price table over the window's full-hour usage aggregate",
-		BilledAPICost: "not_derived: GPT Load does not bill subscription quota. /api/usage estimates use the same price table and are not a provider invoice",
-		Note:          "one row per window duration; 5h and 7d rows cover the same traffic, so never add them together. A row with lower_bound=true has at least one account whose pricing is incomplete",
+		Basis:             "estimated_reference_cost",
+		AggregationBasis:  "credential_records",
+		IdentityAmbiguity: identityAmbiguity,
+		Provenance:        "GPT Load quota observation: observed_usage.estimated_reference_cost_nano_usd, priced from the configured model price table over the window's full-hour usage aggregate",
+		BilledAPICost:     "not_derived: GPT Load does not bill subscription quota. /api/usage estimates use the same price table and are not a provider invoice",
+		Note:              "one row per window duration; 5h and 7d rows cover the same traffic, so never add them together. The sum is over credential records: with identity_ambiguity=true the distinct-account value is only bounded below, and exact is false. A row with lower_bound=true has at least one record whose pricing is incomplete",
 	}
 	if !requested {
 		out.Note = "cost reads were skipped (include_cost=false); quota percentages are still complete"
 		return out
 	}
 	type bucket struct {
-		row QuotaWindowCost
-		sum *big.Int
+		row         QuotaWindowCost
+		sum         *big.Int
+		unambiguous *big.Int
+		clusterMax  map[string]*big.Int
+		ambiguous   bool
 	}
 	buckets := map[string]*bucket{}
 	order := []string{}
@@ -985,27 +1194,41 @@ func costEstimate(accounts []QuotaAccount, requested bool) SubscriptionCostEstim
 			b, ok := buckets[key]
 			if !ok {
 				b = &bucket{row: QuotaWindowCost{WindowSeconds: w.WindowSeconds, WindowKind: w.WindowKind,
-					EstimatedReferenceCostNanoUSD: "0"}, sum: big.NewInt(0)}
+					AggregationBasis: "credential_records", EstimatedReferenceCostNanoUSD: "0"},
+					sum: big.NewInt(0), unambiguous: big.NewInt(0), clusterMax: map[string]*big.Int{}}
 				buckets[key] = b
 				order = append(order, key)
 			}
 			if w.UsedPercent != nil {
 				b.row.AccountsWithUsed++
 			}
-			if w.EstimatedReferenceCostNanoUSD == nil {
-				continue
+			var value *big.Int
+			haveValue := false
+			if w.EstimatedReferenceCostNanoUSD != nil {
+				parsed, err := analytics.NanoFromString(*w.EstimatedReferenceCostNanoUSD)
+				if err != nil {
+					b.row.LowerBound = true
+				} else {
+					value, haveValue = parsed, true
+					b.sum.Add(b.sum, value)
+					b.row.AccountsWithCost++
+					if w.Usage != nil && w.Usage.PricingComplete {
+						b.row.PricingCompleteAccounts++
+					} else {
+						b.row.LowerBound = true
+					}
+				}
 			}
-			value, err := analytics.NanoFromString(*w.EstimatedReferenceCostNanoUSD)
-			if err != nil {
-				b.row.LowerBound = true
-				continue
-			}
-			b.sum.Add(b.sum, value)
-			b.row.AccountsWithCost++
-			if w.Usage != nil && w.Usage.PricingComplete {
-				b.row.PricingCompleteAccounts++
-			} else {
-				b.row.LowerBound = true
+			if account.IdentityAmbiguous {
+				b.ambiguous = true
+				if haveValue {
+					current := b.clusterMax[account.maskCluster]
+					if current == nil || value.Cmp(current) > 0 {
+						b.clusterMax[account.maskCluster] = value
+					}
+				}
+			} else if haveValue {
+				b.unambiguous.Add(b.unambiguous, value)
 			}
 		}
 	}
@@ -1014,6 +1237,16 @@ func costEstimate(accounts []QuotaAccount, requested bool) SubscriptionCostEstim
 		b.row.EstimatedReferenceCostNanoUSD = b.sum.String()
 		if b.row.AccountsWithCost < b.row.AccountsWithUsed {
 			b.row.LowerBound = true
+		}
+		b.row.IdentityAmbiguity = b.ambiguous
+		b.row.Exact = !b.row.LowerBound && !b.ambiguous
+		if b.ambiguous {
+			lower := new(big.Int).Set(b.unambiguous)
+			for _, value := range b.clusterMax {
+				lower.Add(lower, value)
+			}
+			s := lower.String()
+			b.row.DistinctAccountLowerBoundNanoUSD = &s
 		}
 		out.ByWindow = append(out.ByWindow, b.row)
 	}
@@ -1148,7 +1381,7 @@ func (a *API) subscriptionAccounts(ctx context.Context, in InstanceIn) (Envelope
 func RegisterSubscriptionQuota(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_subscription_quota", Title: "Subscription quota inventory",
-		Description: "Complete read-only subscription inventory: every paginated subscription group and credential, deduplicated by channel+mask, with quota windows named by window_seconds (5h/7d, unknown when absent), coverage, staleness, reset credits, availability, and the estimated reference cost per window from GPT Load's price table. Missing values stay null; a failed or mismatched page is reported as partial, never complete.",
+		Description: "Complete read-only subscription inventory: every paginated subscription group and credential, one entry per proven credential_id (a display-mask collision is reported as identity ambiguity with bounds, never merged), with quota windows named by window_seconds (5h/7d, unknown when absent), coverage, staleness, reset credits, availability, and the estimated reference cost per window from GPT Load's price table. Missing values stay null; a failed or mismatched page is reported as partial, never complete, and an omitted count below max_credentials is an explicit null with a lower bound.",
 		Annotations: readOnly(),
 	}, a.subscriptionQuota)
 	return []string{"gptload_subscription_quota"}

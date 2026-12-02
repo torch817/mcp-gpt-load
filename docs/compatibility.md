@@ -142,6 +142,16 @@ to 50; the group collection accepts any value up to 100 and defaults to 20. The 
 subscription quota read follows the returned `pagination.page_size` and `total_pages`
 instead of assuming a page size, and reports a mismatch rather than claiming completeness.
 
+`credential_id` is the id of one credential record (one group membership): the
+`credentials` table's primary key, auto-incrementing across the whole table, with
+`(group_id, fingerprint)` and `(group_id, identity_fingerprint)` unique (rc.67
+`internal/storage/models/group.go`, `internal/storage/migrations/0001_initial.go`). Two
+groups can hold the same upstream account as two rows with two ids. The collection and
+detail routes return `credential_id` but not `identity_fingerprint`; `mask` is a redacted
+display string, not an identity. Equal masks therefore never merge records in
+`gptload_subscription_quota`: they produce `identity_ambiguity` and bounded counts. No
+upstream-account hash is exposed, so the tool does not derive one from the mask.
+
 Success envelopes from rc.67 carry `code: 0` (an integer), not the HTTP status.
 Error envelopes carry a string code such as `VALIDATION_FAILED`; the client rejects
 a string code in an HTTP 200 response as an envelope mismatch.

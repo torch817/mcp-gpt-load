@@ -239,8 +239,14 @@ func TestSubscriptionQuotaCapIsExplicit(t *testing.T) {
 	if doc.Inventory.Complete || !doc.Inventory.CredentialsTruncated {
 		t.Fatalf("inventory=%+v, want truncated and not complete", doc.Inventory)
 	}
-	if doc.Inventory.OmittedCredentials != 15 {
-		t.Fatalf("omitted = %d, want 15", doc.Inventory.OmittedCredentials)
+	if doc.Inventory.OmittedCredentials != nil {
+		t.Fatalf("omitted = %v, want null at the cap: the unread remainder is a lower bound, not a total", *doc.Inventory.OmittedCredentials)
+	}
+	if doc.Inventory.OmittedCredentialsComplete {
+		t.Fatal("an unknown omitted total cannot be complete")
+	}
+	if doc.Inventory.OmittedCredentialsLowerBound != 15 {
+		t.Fatalf("omitted lower bound = %d, want 15", doc.Inventory.OmittedCredentialsLowerBound)
 	}
 	if len(doc.Inventory.PartialReasons) == 0 {
 		t.Fatal("truncation has no partial reason")
