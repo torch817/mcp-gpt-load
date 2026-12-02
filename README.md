@@ -327,6 +327,9 @@ GPT-Load instance or a real provider.
   [docs/architecture.md](docs/architecture.md)
 - Security model and residual risks: [docs/security.md](docs/security.md) · private
   vulnerability reporting: [SECURITY.md](SECURITY.md)
+- Agent skill: [skills/gpt-load-mcp/SKILL.md](skills/gpt-load-mcp/SKILL.md) — generic
+  read and plan-first guidance; copy that directory into your MCP client's skills folder
+  to load it
 - Questions and bugs: [issues](https://github.com/torch817/mcp-gpt-load/issues)
 - MIT — [LICENSE](LICENSE); third-party notices in
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/](LICENSES/)

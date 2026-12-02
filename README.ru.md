@@ -339,6 +339,9 @@ GPT-Load или провайдеру.
   [docs/architecture.md](docs/architecture.md)
 - Модель безопасности и остаточные риски: [docs/security.md](docs/security.md) ·
   приватное сообщение об уязвимостях: [SECURITY.md](SECURITY.md)
+- Скилл для агента: [skills/gpt-load-mcp/SKILL.md](skills/gpt-load-mcp/SKILL.md) —
+  универсальные инструкции по чтению и plan-first изменениям; скопируйте каталог в папку
+  skills вашего MCP-клиента, чтобы загрузить его
 - Вопросы и баги: [issues](https://github.com/torch817/mcp-gpt-load/issues)
 - MIT — [LICENSE](LICENSE); сторонние notices в
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) и [LICENSES/](LICENSES/)
