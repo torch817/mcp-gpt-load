@@ -142,6 +142,19 @@ to 50; the group collection accepts any value up to 100 and defaults to 20. The 
 subscription quota read follows the returned `pagination.page_size` and `total_pages`
 instead of assuming a page size, and reports a mismatch rather than claiming completeness.
 
+Cost coverage and cost exactness are reported on separate axes. The detail route carries
+`observed_usage.estimated_reference_cost_nano_usd` per window; the collection route does
+not, so a cost answer needs one detail read per credential record. `estimated_cost.complete`
+therefore requires the whole requested inventory (no cap truncation, failed page or count
+mismatch) and every detail read (`scope_complete`, `detail_complete`). The native
+record-basis sum is kept exactly; a row's `record_sum_exact` says the arithmetic over the
+records read is exact, while `exact` says the number is an exact whole-inventory
+distinct-account figure. A mask collision bounds the distinct-account value and keeps its
+`distinct_account_lower_bound_nano_usd`; a record without `credential_id` is reported as
+`identity_unverified` and publishes no numeric bound, because the missing identity could
+make it a duplicate of any record. `include_cost=false` is reported as cost not requested,
+not as a completed cost read.
+
 `credential_id` is the id of one credential record (one group membership): the
 `credentials` table's primary key, auto-incrementing across the whole table, with
 `(group_id, fingerprint)` and `(group_id, identity_fingerprint)` unique (rc.67

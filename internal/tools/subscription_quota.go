@@ -389,6 +389,7 @@ type QuotaWindowAggregate struct {
 	CostCoverage                  float64  `json:"cost_coverage_ratio"`
 	EstimatedReferenceCostNanoUSD string   `json:"estimated_reference_cost_nano_usd"`
 	CostIsLowerBound              bool     `json:"cost_is_lower_bound"`
+	CostScopeComplete             bool     `json:"cost_scope_complete"`
 	IdentityAmbiguity             bool     `json:"identity_ambiguity,omitempty"`
 	DistinctAccountsLowerBound    *int     `json:"distinct_accounts_lower_bound,omitempty"`
 	LabelMismatchAccounts         int      `json:"label_mismatch_accounts,omitempty"`
@@ -396,24 +397,39 @@ type QuotaWindowAggregate struct {
 }
 
 // SubscriptionCostEstimate keeps the native estimate unit and its provenance
-// next to the coverage it has.
+// next to the coverage it has. Complete means the whole requested inventory was
+// read and every needed detail read succeeded; ScopeComplete and DetailComplete
+// name the two halves of that claim. IdentityBasis separates record-sum
+// exactness from distinct-account certainty: the record sum can be exact while
+// the distinct-account value is bounded or unknown.
 type SubscriptionCostEstimate struct {
-	Requested         bool              `json:"requested"`
-	Unit              string            `json:"unit"`
-	Currency          string            `json:"currency"`
-	Basis             string            `json:"basis"`
-	AggregationBasis  string            `json:"aggregation_basis"`
-	IdentityAmbiguity bool              `json:"identity_ambiguity"`
-	Provenance        string            `json:"provenance"`
-	BilledAPICost     string            `json:"billed_api_cost"`
-	ByWindow          []QuotaWindowCost `json:"by_window,omitempty"`
-	Note              string            `json:"note"`
+	Requested                 bool              `json:"requested"`
+	Complete                  bool              `json:"complete"`
+	ScopeComplete             bool              `json:"scope_complete"`
+	DetailComplete            bool              `json:"detail_complete"`
+	IdentityBasis             string            `json:"identity_basis"`
+	UnverifiedIdentityRecords int               `json:"unverified_identity_records"`
+	PartialReasons            []string          `json:"partial_reasons,omitempty"`
+	Unit                      string            `json:"unit"`
+	Currency                  string            `json:"currency"`
+	Basis                     string            `json:"basis"`
+	AggregationBasis          string            `json:"aggregation_basis"`
+	IdentityAmbiguity         bool              `json:"identity_ambiguity"`
+	Provenance                string            `json:"provenance"`
+	BilledAPICost             string            `json:"billed_api_cost"`
+	ByWindow                  []QuotaWindowCost `json:"by_window,omitempty"`
+	Note                      string            `json:"note"`
 }
 
 // QuotaWindowCost is the reference-cost rollup for one window duration.
-// estimated_reference_cost_nano_usd is the sum over credential records; when
-// identity is ambiguous the distinct-account value is only bounded, so exact
-// stays false and the lower bound is reported next to it.
+// estimated_reference_cost_nano_usd is the exact sum over the credential
+// records that were read. RecordSumExact says that arithmetic is exact;
+// ScopeComplete says the read set is the whole requested inventory; Exact is
+// the conjunction of the two plus a proven identity basis. When identity is
+// ambiguous (a mask collision) the distinct-account value is only bounded, so
+// exact stays false and the bound is reported next to it. A record without a
+// credential_id makes the distinct-account relation unknown: IdentityUnverified
+// is set, exact is false, and no numeric bound is invented.
 type QuotaWindowCost struct {
 	WindowSeconds                    *int64  `json:"window_seconds"`
 	WindowKind                       string  `json:"window_kind"`
@@ -423,7 +439,10 @@ type QuotaWindowCost struct {
 	PricingCompleteAccounts          int     `json:"pricing_complete_accounts"`
 	EstimatedReferenceCostNanoUSD    string  `json:"estimated_reference_cost_nano_usd"`
 	LowerBound                       bool    `json:"lower_bound"`
+	ScopeComplete                    bool    `json:"scope_complete"`
+	RecordSumExact                   bool    `json:"record_sum_exact"`
 	IdentityAmbiguity                bool    `json:"identity_ambiguity"`
+	IdentityUnverified               bool    `json:"identity_unverified,omitempty"`
 	Exact                            bool    `json:"exact"`
 	DistinctAccountLowerBoundNanoUSD *string `json:"distinct_account_lower_bound_nano_usd,omitempty"`
 }
@@ -585,11 +604,13 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 
 	// Detailed reads carry the estimated reference cost; the collection route
 	// does not. They are read only when cost was requested.
+	detailComplete := true
 	if includeCost {
 		for i := range members {
 			m := &members[i]
 			if ctx.Err() != nil {
 				m.detailErr = "DEADLINE"
+				detailComplete = false
 				inv.addCostPartial("credential detail reads stopped at the call budget")
 				break
 			}
@@ -597,6 +618,7 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 				map[string]string{"group_id": itoa64(int64(m.groupID)), "credential_id": itoa64(int64(m.credentialID))}, nil)
 			if derr != nil {
 				m.detailErr = AsToolError(derr).Code
+				detailComplete = false
 				inv.FailedReads = append(inv.FailedReads, "credential "+itoa64(int64(m.credentialID))+": "+m.detailErr)
 				inv.addCostPartial("credential detail read failed; cost coverage is incomplete")
 				continue
@@ -606,6 +628,7 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 			}
 			if jerr := json.Unmarshal(env.RawData(), &detail); jerr != nil || detail.Observation == nil {
 				m.detailErr = "RESPONSE_SHAPE"
+				detailComplete = false
 				inv.FailedReads = append(inv.FailedReads, "credential "+itoa64(int64(m.credentialID))+": RESPONSE_SHAPE")
 				inv.addCostPartial("credential detail did not decode; cost coverage is incomplete")
 				continue
@@ -613,6 +636,16 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 			m.observation = *detail.Observation
 		}
 	}
+
+	// Cost completeness is coverage, not arithmetic: it needs the whole requested
+	// inventory and every detail read. Record-sum exactness is reported per row
+	// and separately from distinct-account certainty.
+	if !includeCost {
+		inv.addCostPartial("cost was not requested (include_cost=false); quota percentages are unaffected")
+	} else if !inv.Complete {
+		inv.addCostPartial("the inventory is incomplete (see partial_reasons), so the cost sum covers only the credential records that were read and is not a whole-inventory total")
+	}
+	inv.CostComplete = includeCost && inv.Complete && detailComplete
 
 	accounts := buildQuotaAccounts(members, now)
 	inv.CredentialRecords = len(accounts)
@@ -634,19 +667,29 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 		inv.addIdentityNote(fmt.Sprintf("%d credential record(s) in %d group(s) share a display mask; the read API exposes no upstream-account fingerprint, so the possible upstream-account count and cost are bounded (%d..%d), not exact", inv.IdentityAmbiguityRecords, inv.IdentityAmbiguityClusters, lower, len(accounts)))
 	}
 
+	windows := aggregateQuotaWindows(accounts, includeCost && inv.Complete)
+	cost := costEstimate(accounts, costScope{
+		Requested:                 includeCost,
+		InventoryComplete:         inv.Complete,
+		DetailComplete:            detailComplete,
+		IdentityAmbiguity:         inv.IdentityAmbiguity,
+		UnverifiedIdentityRecords: inv.UnverifiedIdentityRecords,
+		PartialReasons:            inv.CostPartialReasons,
+	})
 	out := SubscriptionQuotaOut{
 		ObservedAtMS: observedAt(accounts, now),
 		Inventory:    inv,
 		Accounts:     accounts,
-		Windows:      aggregateQuotaWindows(accounts),
-		Cost:         costEstimate(accounts, includeCost, inv.IdentityAmbiguity),
+		Windows:      windows,
+		Cost:         cost,
 		Notes: []string{
 			"window identity is window_seconds; upstream id/label_key are reported but never used as a duration",
 			"used percent is percentage points of that window's limit; the rollup sums percentage points across credential records and is not a token count or an equal-capacity claim",
 			"account identity is credential_id (the record id); a display mask is never identity, and shared masks are reported as identity ambiguity with bounds instead of being merged",
 			"estimated reference cost is what GPT Load prices the observed usage at from its model price table; it is not a provider invoice or a billed API charge",
 			"overlapping windows (for example 5h and 7d on the same account) cover the same traffic; the cost of two windows must not be added together",
-			"the per-window cost sum is over credential records; when identity_ambiguity is true the distinct-account value is only bounded by distinct_account_lower_bound_nano_usd, so exact is false",
+			"estimated_cost.complete means the whole requested inventory was read and every needed detail read succeeded; scope_complete and detail_complete name the halves. record_sum_exact on a row is the arithmetic over the records read; exact is whole-inventory distinct-account exactness, so a truncated inventory or an unverified identity leaves exact false even when the record sum is exact",
+			"the per-window cost sum is over credential records; when identity_ambiguity is true the distinct-account value is only bounded by distinct_account_lower_bound_nano_usd, and a record without credential_id is reported as identity_unverified without a numeric distinct-account bound",
 		},
 	}
 	env := Envelope{
@@ -656,7 +699,7 @@ func (a *API) subscriptionQuota(ctx context.Context, in SubscriptionQuotaIn) (En
 		Provenance: "native_api+composed",
 		Effect:     string(compat.EffectRead),
 		Completeness: &Completeness{Scope: "subscription_quota", Records: int64(len(accounts)),
-			Partial:   !inv.Complete || !inv.CostComplete || inv.IdentityAmbiguity || inv.UnverifiedIdentityRecords > 0,
+			Partial:   !inv.Complete || (includeCost && !inv.CostComplete) || inv.IdentityAmbiguity || inv.UnverifiedIdentityRecords > 0,
 			Truncated: inv.CredentialsTruncated || inv.GroupsTruncated},
 	}
 	if inv.PartialReasons != nil {
@@ -1055,8 +1098,10 @@ func appendUniqueUint(list []uint64, value uint64) []uint64 {
 }
 
 // aggregateQuotaWindows rolls accounts up per window duration. Windows with
-// different durations are separate rows and are never combined.
-func aggregateQuotaWindows(accounts []QuotaAccount) []QuotaWindowAggregate {
+// different durations are separate rows and are never combined. scopeComplete
+// is true only when cost was requested and the whole requested inventory was
+// read; when false the cost sum covers only the records read (or no cost).
+func aggregateQuotaWindows(accounts []QuotaAccount, scopeComplete bool) []QuotaWindowAggregate {
 	type bucket struct {
 		agg               QuotaWindowAggregate
 		cost              *big.Int
@@ -1131,12 +1176,13 @@ func aggregateQuotaWindows(accounts []QuotaAccount) []QuotaWindowAggregate {
 		// A window that has a known usage but no cost is a cost gap; an account
 		// that simply has no such window is not.
 		b.agg.CostIsLowerBound = b.lower || b.agg.AccountsWithCost < b.agg.AccountsWithUsed
+		b.agg.CostScopeComplete = scopeComplete
 		if b.ambiguousRecords > 0 {
 			b.agg.IdentityAmbiguity = true
 			lower := b.windowRecords - b.ambiguousRecords + len(b.ambiguousClusters)
 			b.agg.DistinctAccountsLowerBound = intPtr(lower)
 		}
-		b.agg.Note = "sum of used percentage points over credential records with a known value; each record's window is an independent percentage scale, not tokens and not an equal-capacity claim. Cost sums distinct records only; do not add different window durations together. When identity_ambiguity is true the record count is not a proven distinct-account count"
+		b.agg.Note = "sum of used percentage points over credential records with a known value; each record's window is an independent percentage scale, not tokens and not an equal-capacity claim. Cost sums distinct records only; do not add different window durations together. When identity_ambiguity is true the record count is not a proven distinct-account count. When cost_scope_complete is false only part of the inventory was read, so the cost sum is not a whole-inventory total"
 		out = append(out, b.agg)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1161,21 +1207,53 @@ func windowKeyFromView(w QuotaWindowView) string {
 	}, "|")
 }
 
+// costScope is the coverage and identity context a cost estimate is built from.
+// Coverage (requested + whole inventory + every detail read) and exactness
+// (record sum vs distinct-account certainty) are deliberately separate.
+type costScope struct {
+	Requested                 bool
+	InventoryComplete         bool
+	DetailComplete            bool
+	IdentityAmbiguity         bool
+	UnverifiedIdentityRecords int
+	PartialReasons            []string
+}
+
 // costEstimate separates the native estimate from any billed API cost. The
-// per-window sum is over credential records. When two records share a display
-// mask the distinct-account value can be lower, so the row reports a lower
-// bound and exact=false instead of claiming an unprovable exact total.
-func costEstimate(accounts []QuotaAccount, requested, identityAmbiguity bool) SubscriptionCostEstimate {
-	out := SubscriptionCostEstimate{
-		Requested: requested, Unit: "nano_usd", Currency: "USD",
-		Basis:             "estimated_reference_cost",
-		AggregationBasis:  "credential_records",
-		IdentityAmbiguity: identityAmbiguity,
-		Provenance:        "GPT Load quota observation: observed_usage.estimated_reference_cost_nano_usd, priced from the configured model price table over the window's full-hour usage aggregate",
-		BilledAPICost:     "not_derived: GPT Load does not bill subscription quota. /api/usage estimates use the same price table and are not a provider invoice",
-		Note:              "one row per window duration; 5h and 7d rows cover the same traffic, so never add them together. The sum is over credential records: with identity_ambiguity=true the distinct-account value is only bounded below, and exact is false. A row with lower_bound=true has at least one record whose pricing is incomplete",
+// per-window sum is over the credential records that were read. A row's
+// record_sum_exact describes that arithmetic; its exact is whole-inventory
+// distinct-account exactness, which also needs a complete scope and a proven
+// identity. When two records share a display mask the distinct-account value
+// can be lower, so the row reports a lower bound; a record without a
+// credential_id leaves the relation unknown, so no numeric bound is invented.
+func costEstimate(accounts []QuotaAccount, scope costScope) SubscriptionCostEstimate {
+	identityBasis := "record_exact"
+	switch {
+	case !scope.Requested:
+		identityBasis = "not_requested"
+	case scope.UnverifiedIdentityRecords > 0:
+		identityBasis = "unverified_records"
+	case scope.IdentityAmbiguity:
+		identityBasis = "bounded_records"
 	}
-	if !requested {
+	out := SubscriptionCostEstimate{
+		Requested:                 scope.Requested,
+		Complete:                  scope.Requested && scope.InventoryComplete && scope.DetailComplete,
+		ScopeComplete:             scope.InventoryComplete,
+		DetailComplete:            scope.DetailComplete,
+		IdentityBasis:             identityBasis,
+		UnverifiedIdentityRecords: scope.UnverifiedIdentityRecords,
+		PartialReasons:            append([]string(nil), scope.PartialReasons...),
+		Unit:                      "nano_usd",
+		Currency:                  "USD",
+		Basis:                     "estimated_reference_cost",
+		AggregationBasis:          "credential_records",
+		IdentityAmbiguity:         scope.IdentityAmbiguity,
+		Provenance:                "GPT Load quota observation: observed_usage.estimated_reference_cost_nano_usd, priced from the configured model price table over the window's full-hour usage aggregate",
+		BilledAPICost:             "not_derived: GPT Load does not bill subscription quota. /api/usage estimates use the same price table and are not a provider invoice",
+		Note:                      "one row per window duration; 5h and 7d rows cover the same traffic, so never add them together. estimated_reference_cost_nano_usd is the exact sum over the credential records that were read and record_sum_exact states that arithmetic. scope_complete is false when the inventory was truncated or a page failed, so the row is not a whole-inventory total; detail_complete is false when a detail read failed (lower_bound=true covers the missing cost). exact is whole-inventory distinct-account exactness: false for an incomplete scope, a pricing gap, a mask collision (bounded by distinct_account_lower_bound_nano_usd) or an id-less record (identity_unverified, no numeric bound)",
+	}
+	if !scope.Requested {
 		out.Note = "cost reads were skipped (include_cost=false); quota percentages are still complete"
 		return out
 	}
@@ -1238,9 +1316,17 @@ func costEstimate(accounts []QuotaAccount, requested, identityAmbiguity bool) Su
 		if b.row.AccountsWithCost < b.row.AccountsWithUsed {
 			b.row.LowerBound = true
 		}
+		b.row.ScopeComplete = scope.InventoryComplete
+		b.row.RecordSumExact = !b.row.LowerBound
 		b.row.IdentityAmbiguity = b.ambiguous
-		b.row.Exact = !b.row.LowerBound && !b.ambiguous
-		if b.ambiguous {
+		b.row.IdentityUnverified = scope.UnverifiedIdentityRecords > 0
+		b.row.Exact = b.row.RecordSumExact && b.row.ScopeComplete && !b.row.IdentityAmbiguity && !b.row.IdentityUnverified
+		// A numeric distinct-account bound is justified only for a mask
+		// collision over a fully read inventory with no unverified record:
+		// an unverified record could be a duplicate of any account, and an
+		// unread record could add cost, so either case would overstate the
+		// bound.
+		if b.ambiguous && !b.row.IdentityUnverified && scope.InventoryComplete {
 			lower := new(big.Int).Set(b.unambiguous)
 			for _, value := range b.clusterMax {
 				lower.Add(lower, value)
@@ -1381,7 +1467,7 @@ func (a *API) subscriptionAccounts(ctx context.Context, in InstanceIn) (Envelope
 func RegisterSubscriptionQuota(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_subscription_quota", Title: "Subscription quota inventory",
-		Description: "Complete read-only subscription inventory: every paginated subscription group and credential, one entry per proven credential_id (a display-mask collision is reported as identity ambiguity with bounds, never merged), with quota windows named by window_seconds (5h/7d, unknown when absent), coverage, staleness, reset credits, availability, and the estimated reference cost per window from GPT Load's price table. Missing values stay null; a failed or mismatched page is reported as partial, never complete, and an omitted count below max_credentials is an explicit null with a lower bound.",
+		Description: "Complete read-only subscription inventory: every paginated subscription group and credential, one entry per proven credential_id (a display-mask collision is reported as identity ambiguity with bounds, never merged), with quota windows named by window_seconds (5h/7d, unknown when absent), coverage, staleness, reset credits, availability, and the estimated reference cost per window from GPT Load's price table. Missing values stay null; a failed or mismatched page is reported as partial, never complete, and an omitted count below max_credentials is an explicit null with a lower bound. Cost coverage (complete/scope_complete/detail_complete) and record-sum exactness are reported separately from whole-inventory distinct-account exactness; a truncated read, failed detail, mask collision or id-less record leaves exact false.",
 		Annotations: readOnly(),
 	}, a.subscriptionQuota)
 	return []string{"gptload_subscription_quota"}

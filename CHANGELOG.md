@@ -36,6 +36,21 @@
   `omitted_credentials` is `null` with `omitted_credentials_lower_bound`, `unread_groups`
   and `omitted_credentials_complete: false`, and no page is read past the cap. The tool
   payload still carries no e-mail, mask or proxy.
+* Quota cost scope repair: `gptload_subscription_quota` no longer reports
+  `cost_complete: true` or a row `exact: true` for an incomplete scope. A
+  `max_credentials` truncation, a failed page or a count mismatch now set
+  `inventory.cost_complete: false` and the cost block's `complete`, `scope_complete` and
+  `partial_reasons`, while the native record-basis sum is kept and a row's
+  `record_sum_exact` still states that the arithmetic over the records read is exact. A
+  record without `credential_id` keeps `cost_complete: true` (coverage is real) but sets
+  `identity_basis: unverified_records`, `identity_unverified` on each row and
+  `exact: false`, and publishes no numeric distinct-account bound it cannot justify.
+  `exact` now means whole-inventory distinct-account exactness: it also stays false for a
+  truncated inventory, a failed page and a pricing gap, while a mask collision keeps its
+  `distinct_account_lower_bound_nano_usd` and the full, unambiguous inventory keeps
+  `exact: true`. `include_cost=false` reports `cost_complete: false` with an explicit
+  "not requested" reason instead of an empty complete cost claim. The window rollups gain
+  `cost_scope_complete` for the same reason.
 * Collections: `gptload_credentials_list` and `gptload_groups_list` no longer report a
   page of a multi-page collection as complete. They mark `partial`, set `truncated` when
   later pages exist, state the page position and surface an upstream `page_size` that

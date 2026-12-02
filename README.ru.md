@@ -366,10 +366,15 @@ reset credit.
   покрывают один и тот же трафик, поэтому строки раздельные и их нельзя складывать.
   `billed_api_cost` содержит `not_derived`: квота подписки не выставляется как счёт, а
   оценки `/api/usage` используют ту же таблицу цен, а не инвойс. Сумма по окну — по
-  записям credential (`aggregation_basis: credential_records`); при неоднозначной
-  идентичности строка имеет `exact: false` и
-  `distinct_account_lower_bound_nano_usd`, чтобы итог не выдавался за точное число
-  различных аккаунтов.
+  записям credential (`aggregation_basis: credential_records`). Полнота и точность
+  разделены: `estimated_cost.complete` означает, что прочитан весь запрошенный инвентарь
+  и все нужные detail-запросы удались (`scope_complete`, `detail_complete` и
+  `partial_reasons`), а `record_sum_exact` строки говорит только об арифметике по
+  прочитанным записям. `exact` строки — это точность числа различных аккаунтов для всего
+  инвентаря: усечённый инвентарь, неудавшаяся страница, неудавшийся detail-запрос
+  (`lower_bound`), коллизия масок (`identity_ambiguity` с
+  `distinct_account_lower_bound_nano_usd`) или запись без id (`identity_unverified`, без
+  числовой границы) дают `exact: false`, не отбрасывая нативную сумму по записям.
 
 ## Модель безопасности
 

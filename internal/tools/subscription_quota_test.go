@@ -735,11 +735,14 @@ func TestSubscriptionQuotaCostCanBeSkipped(t *testing.T) {
 	if err := json.Unmarshal(env.RawData(), &doc); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if doc.Cost.Requested || len(doc.Cost.ByWindow) != 0 {
-		t.Fatalf("cost was skipped but reported: %+v", doc.Cost)
+	if doc.Cost.Requested || doc.Cost.Complete || len(doc.Cost.ByWindow) != 0 {
+		t.Fatalf("cost was skipped but reported as covered: %+v", doc.Cost)
 	}
-	if !doc.Inventory.Complete || !doc.Inventory.CostComplete {
-		t.Fatalf("inventory = %+v, want complete with no cost gap", doc.Inventory)
+	if len(doc.Cost.PartialReasons) == 0 || !strings.Contains(strings.Join(doc.Cost.PartialReasons, " "), "not requested") {
+		t.Fatalf("a skipped cost read must say why the cost block is not complete: %+v", doc.Cost)
+	}
+	if !doc.Inventory.Complete || doc.Inventory.CostComplete {
+		t.Fatalf("inventory = %+v, want the percentage inventory complete and cost explicitly not read", doc.Inventory)
 	}
 	for _, account := range doc.Accounts {
 		for _, w := range account.Windows {

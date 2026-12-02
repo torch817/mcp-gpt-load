@@ -360,10 +360,15 @@ What the payload guarantees:
   7d window cover the same traffic, so the rows are separate and must not be added
   together. `billed_api_cost` says `not_derived`: subscription quota is not billed, and
   `/api/usage` estimates use the same price table rather than an invoice. The per-window
-  sum is over credential records and says so (`aggregation_basis: credential_records`);
-  when identity is ambiguous the row has `exact: false` and a
-  `distinct_account_lower_bound_nano_usd`, so the total is not presented as an exact
-  distinct-account figure.
+  sum is over credential records and says so (`aggregation_basis: credential_records`).
+  Coverage and exactness are separate: `estimated_cost.complete` means the whole requested
+  inventory was read and every needed detail read succeeded (`scope_complete`,
+  `detail_complete`, with `partial_reasons`), while a row's `record_sum_exact` only says
+  the arithmetic over the records read is exact. A row's `exact` is whole-inventory
+  distinct-account exactness, so a truncated inventory, a failed page, a failed detail
+  read (`lower_bound`), a mask collision (`identity_ambiguity` with
+  `distinct_account_lower_bound_nano_usd`) or an id-less record (`identity_unverified`,
+  no numeric bound) all leave `exact: false` without discarding the native record sum.
 
 ## Safety model
 
