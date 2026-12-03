@@ -53,17 +53,17 @@ GPT-Load.
 
 ### Загрузка (Linux amd64)
 
-В [релизе v0.1.2](https://github.com/torch817/mcp-gpt-load/releases/tag/v0.1.2) есть
+В [релизе v0.1.3](https://github.com/torch817/mcp-gpt-load/releases/tag/v0.1.3) есть
 готовый бинарник, README, лицензия и скилл для агента. Проверьте архив до распаковки и
 запуска:
 
 ```bash
-curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/gpt-load-mcp_0.1.2_linux_amd64.tar.gz
-curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/SHA256SUMS
+curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.3/gpt-load-mcp_0.1.3_linux_amd64.tar.gz
+curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.3/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf gpt-load-mcp_0.1.2_linux_amd64.tar.gz
+tar -xzf gpt-load-mcp_0.1.3_linux_amd64.tar.gz
 ./gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
+# gpt-load-mcp 0.1.3 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 Бинарник статический (`CGO_ENABLED=0`) и не требует runtime-зависимостей. Для других
@@ -76,9 +76,9 @@ tar -xzf gpt-load-mcp_0.1.2_linux_amd64.tar.gz
 ```bash
 git clone https://github.com/torch817/mcp-gpt-load.git
 cd mcp-gpt-load
-make build VERSION=0.1.2
+make build VERSION=0.1.3
 dist/gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
+# gpt-load-mcp 0.1.3 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 `make build` собирает статический бинарник в `dist/gpt-load-mcp`; `VERSION` — также
@@ -514,7 +514,7 @@ JSON-RPC, а сервер построен на официальном MCP SDK; 
 make test        # go test ./...
 make race        # go test -race ./...
 make vet
-make build VERSION=0.1.2
+make build VERSION=0.1.3
 make catalog     # перегенерировать docs/coverage.md
 ```
 

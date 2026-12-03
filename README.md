@@ -53,17 +53,17 @@ HTTP API and nothing else.
 
 ### Download (Linux amd64)
 
-The [v0.1.2 release](https://github.com/torch817/mcp-gpt-load/releases/tag/v0.1.2)
+The [v0.1.3 release](https://github.com/torch817/mcp-gpt-load/releases/tag/v0.1.3)
 contains a prebuilt binary, the README, the license and the agent skill. Verify the
 archive before extracting or running anything:
 
 ```bash
-curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/gpt-load-mcp_0.1.2_linux_amd64.tar.gz
-curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/SHA256SUMS
+curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.3/gpt-load-mcp_0.1.3_linux_amd64.tar.gz
+curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.3/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf gpt-load-mcp_0.1.2_linux_amd64.tar.gz
+tar -xzf gpt-load-mcp_0.1.3_linux_amd64.tar.gz
 ./gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
+# gpt-load-mcp 0.1.3 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 The binary is static (`CGO_ENABLED=0`) and has no runtime dependencies. For other
@@ -76,9 +76,9 @@ You need Go 1.25.4 (the version in `go.mod`).
 ```bash
 git clone https://github.com/torch817/mcp-gpt-load.git
 cd mcp-gpt-load
-make build VERSION=0.1.2
+make build VERSION=0.1.3
 dist/gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
+# gpt-load-mcp 0.1.3 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 `make build` writes a static binary to `dist/gpt-load-mcp`; `VERSION` is also the default
@@ -499,7 +499,7 @@ official MCP SDK; the server negotiates MCP `2024-11-05` … `2025-11-25` over s
 make test        # go test ./...
 make race        # go test -race ./...
 make vet
-make build VERSION=0.1.2
+make build VERSION=0.1.3
 make catalog     # regenerate docs/coverage.md
 ```
 

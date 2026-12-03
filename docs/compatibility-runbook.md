@@ -227,13 +227,23 @@ go test ./... && go vet ./... && gofmt -l .
 | Secrets | `bash scripts/secret-scan.sh` | scanner self-test fails on a generated token, then a clean full-history scan |
 | Packaged stdio | `go test ./tests/stdio -v` | handshake, 116 tools, gates, fake API only |
 | Installed binary | `GPTLOAD_MCP_BIN=~/.local/bin/gpt-load-mcp go test ./tests/stdio -run TestInstalledBinary` | read contract and schema hold on the installed build |
-| Route coverage | `./dist/gpt-load-mcp catalog` | prints the confirmation; matches `docs/coverage.md` |
-| Build reproducibility | `make build` twice, `sha256sum dist/gpt-load-mcp` | identical bytes (`-trimpath`, no timestamps) |
+| Route coverage | `./dist/gpt-load-mcp catalog > "$RUNNER_TEMP/coverage.md"` | CI prints the confirmation line only; equality with `docs/coverage.md` is a local gate (§8), not a CI diff |
+| Build reproducibility | two builds of the same clean committed tree, `sha256sum dist/gpt-load-mcp` | identical bytes within one tree/stamp state (`-trimpath`, no timestamps; see the VCS-stamp caveat below) |
 | Doc counts | `grep -rn "109 of the 116\|109-of-116" docs README* skills \| grep -v compatibility-runbook.md` | no hit; the admin surface is 110 of 116 |
 
 The last row is a checklist item, not a test: the 109 figure was stale (six
 secret-scope tools are the only difference, 116 − 6 = 110). Re-grep after any role or
 tool-count change.
+
+**VCS-stamp caveat.** Go embeds `vcs.revision`, `vcs.modified` and the commit time in
+the binary unless `-buildvcs=false`, and `-trimpath` does not remove them. Two builds
+from the same tree state are byte-identical, but a build from a dirty working tree is
+not reproducible from the published commit, and two different commits never match.
+For a release artifact, build a clean checkout of the exact commit with
+`CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Version=<version>"` and check
+`go version -m dist/gpt-load-mcp` reports that commit with `vcs.modified=false`; record
+the commit in the release notes. Compare hashes only between builds of the same clean
+commit.
 
 ## 10. Release workflow (manual signoff)
 

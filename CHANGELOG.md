@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 — 2026-12-03
+
+v0.1.3 is the first release that names this accumulated block: v0.1.2 shipped from
+these entries without a changelog section of its own.
 
 * Compatibility: accept GPT Load `2.0.0-rc.69` (`55b7f69b…`, 2026-12-03) as a third
   audited release. `internal/control/http_routes.go` keeps sha256 `d9e69058…` and 93
