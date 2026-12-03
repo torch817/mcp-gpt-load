@@ -1,11 +1,12 @@
 # mcp-gpt-load — an MCP server for GPT-Load
 
 **An unofficial [Model Context Protocol](https://modelcontextprotocol.io) server for a
-self-hosted [GPT-Load](https://github.com/tbphp/gpt-load) gateway.** It gives an MCP
-client typed access to groups, credentials, proxies, access keys, request logs, usage
-and cost — and lets an operator make changes either with direct, role-scoped tools or
-through multi-step plans approved on the host. The GPT-Load `AUTH_KEY` stays out of the
-model's context.
+self-hosted [GPT-Load](https://github.com/tbphp/gpt-load) gateway.** Use it to answer
+operational questions — which subscription account is closest to its limit, which group
+and model drive spend, why a route is not resolvable — and to make bounded changes:
+preview a plan, record approval on the host, apply it, then reconcile what the readback
+proved. Credential, proxy and access-key reveal operations write to local artifacts, so
+the GPT-Load `AUTH_KEY` and raw secrets stay out of the model's context.
 
 English · [Русский](README.ru.md)
 
@@ -15,35 +16,23 @@ English · [Русский](README.ru.md)
 [![MCP protocol](https://img.shields.io/badge/MCP%20protocol-2024--11--05%20%E2%80%A6%202025--11--25-blue)](docs/compatibility.md)
 [![status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange)](#safety-model)
 
-> **Experimental (pre-1.0).** This is not production-ready software, and it has had no
-> external security audit or certification. The code at this commit repairs four defects
-> found by an internal review and corrects the safety claims of the earlier README. The
-> limits that remain: **outbound destination validation is literal-only — public hostnames
-> are not resolved before use, so DNS rebinding between the check and the dial is not
-> prevented**, **a managed proxy URL can change between the guard's catalog read and the
-> dial**, and **every direct mutation now writes a durable intent before the request and a
-> terminal phase after it** (reads and readbacks are not journaled). Direct mutations still
-> have no approval step. At this commit a cancelled
-> plan is terminal, apply re-checks the expected-before fingerprints recorded at preview, a
-> lost write response is a non-retryable `OUTCOME_UNKNOWN` naming the idempotency key that
-> was sent, and reconcile proves absence only on a `NOT_FOUND` readback. Choose the
-> posture deliberately: `policy.role: "observer"` for read-only analytics, or
-> `policy.role: "admin"` for full gateway management (109 of the 116 tools — every
-> operation outside the six-tool secret scope, including destructive ones).
-> `secret-operator` is the supported role for the full 116 and is a separate decision; the
-> shipped host config is unchanged, so activation is a later node operation.
-> Keep the client's own approval gate. With Hermes `trust: untrusted`, a write-capable
-> MCP call asks the user on the standard approval surface while the profile runs
-> approvals. `approvals.mode: off`, `/yolo`/`--yolo`, or a remembered per-tool Allow
-> suppress that prompt, and `trust: untrusted` alone then guarantees nothing.
-> `policy.allow_unapproved_apply: true` removes only the extra out-of-chat
-> `gpt-load-mcp approve` step for change sets; it does not bypass that client gate.
-> A role or a delegation flag authorizes a posture, not a particular live write.
+> **Experimental (pre-1.0).** Not production-ready; no external security audit or
+> certification. Known limits: outbound destination validation does not resolve public
+> hostnames, so DNS rebinding is not prevented; a managed proxy URL can change between
+> validation and dial; direct single-call mutations are journaled but have no approval
+> step. Choose the posture deliberately: `observer` for read-only analytics, `operator`
+> for non-destructive changes and probes, `admin` for gateway management including
+> deletion (110 of the 116 tools), or `secret-operator` for the full surface (116,
+> including six secret-scope reveal/export/OAuth tools). Keep the MCP client's own
+> approval gate as well;
+> a role or a delegation flag authorizes a posture, not a particular live write. Details
+> are in the safety model below.
 
-> **Pinned to GPT-Load `v2.0.0-rc.67`.** Upstream has since published `v2.0.0-rc.68`.
-> Against any other version this server stays **read-only**: writes, probes and secret
-> operations fail with `UPSTREAM_VERSION_UNVERIFIED`; reads remain available. A re-audit
-> is pending.
+> **Supported upstream: GPT-Load `v2.0.0-rc.67` and `v2.0.0-rc.68`.** rc.68 is accepted
+> because its control route table is byte-identical (93 entries); the control-plane delta
+> is the additive `header_rules.default`. Any other version, including `rc.69`, is
+> read-only: writes, probes and secret operations fail with
+> `UPSTREAM_VERSION_UNVERIFIED`.
 
 ## Who it is for
 
@@ -61,16 +50,38 @@ HTTP API and nothing else.
 
 ## Quickstart
 
-You need Go 1.25.4 (the version in `go.mod`) to build. The binary has no runtime
-dependencies. There are no published binary releases; build from source.
+### Download (Linux amd64)
+
+The [v0.1.2 release](https://github.com/torch817/mcp-gpt-load/releases/tag/v0.1.2)
+contains a prebuilt binary, the README, the license and the agent skill. Verify the
+archive before extracting or running anything:
+
+```bash
+curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/gpt-load-mcp_0.1.2_linux_amd64.tar.gz
+curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf gpt-load-mcp_0.1.2_linux_amd64.tar.gz
+./gpt-load-mcp version
+# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68)
+```
+
+The binary is static (`CGO_ENABLED=0`) and has no runtime dependencies. For other
+platforms, build from source.
+
+### Build from source
+
+You need Go 1.25.4 (the version in `go.mod`).
 
 ```bash
 git clone https://github.com/torch817/mcp-gpt-load.git
 cd mcp-gpt-load
-go build -trimpath -o dist/gpt-load-mcp ./cmd/gpt-load-mcp
+make build VERSION=0.1.2
 dist/gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67)
+# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68)
 ```
+
+`make build` writes a static binary to `dist/gpt-load-mcp`; `VERSION` is also the default
+in the Makefile.
 
 Write a minimal config. `policy.role` defaults to `observer`, so the first run cannot
 mutate the gateway. `state_dir` holds the plan journal and artifacts and may be relative:
@@ -99,16 +110,17 @@ so an omitted role cannot mutate the gateway. Choose one posture and record it:
 
 - **Observer / analytics:** keep `policy.role: "observer"`. Reads, usage, logs and route
   inspection work; every write, probe and secret operation returns `ROLE_DENIED`.
-- **Full gateway management:** set `policy.role: "admin"`. That reaches 109 of the 116
+- **Full gateway management:** set `policy.role: "admin"`. That reaches 110 of the 116
   tools — every operation outside the six-tool secret scope, including
   group/credential/proxy/price deletion, settings and channel changes. It deliberately
-  does not reach the six raw-secret reveal/export tools; those require `secret-operator`,
-  which is a strict superset and also grants deletes.
+  does not reach the six secret-scope tools (reveal, download, export-all and OAuth
+  completion); those require `secret-operator`, which is a strict superset and also
+  grants deletes.
 - **Full 116 (secret operations):** set `policy.role: "secret-operator"` using
   [`examples/config.secret-operator.example.json`](examples/config.secret-operator.example.json).
-  All six reveal/download/export tools become callable; every value still goes to a
-  `0600` artifact in a `0700` root, and `artifact get` is the only read path. This is the
-  supported code path exercised by `tests/stdio`; it is not activated on the shipped host.
+  All six secret-scope tools become callable; every value still goes to a `0600` artifact
+  in a `0700` root, and `artifact get` is the only read path. The secret path is
+  exercised by `tests/stdio` against the fake API.
 - **`operator`** is the middle tier, not "full admin": it adds non-destructive mutations
   and probes but cannot delete objects, change global settings
   (`gptload_settings_update`) or a group's channel, or delete access keys and prices.
@@ -187,10 +199,11 @@ name. Prompts are text guidance; they are not a policy or an approval mechanism.
 | `investigate_failure` | "Investigate request `<id>`: log facts first, hypotheses second." | `gptload_request_diagnose` (with `gptload_logs_list` / `gptload_log_get` for raw records) |
 | `safe_change` | "Disable group 7 — preview it, then wait for my approval. It stays disabled until it is explicitly re-enabled; there is no scheduler." | `gptload_change_preview` → local `approve` → `gptload_change_apply` → `gptload_operation_reconcile` |
 
-There is no prompt for quota totals on purpose: the tool is the answer. Ask for "quota
-left across every subscription account" and the agent must call
-`gptload_subscription_quota`; `gptload_subscription_accounts` is the four-account home
-widget and says so in `completeness` and `warnings`.
+There is no prompt for quota totals on purpose: the tool is the answer. Ask "which
+subscription accounts are closest to their 5h or 7d limit, and what is the estimated
+reference cost?" and the agent must call `gptload_subscription_quota`;
+`gptload_subscription_accounts` is the four-account home widget and says so in
+`completeness` and `warnings`.
 
 A read the agent can do on its own. This is a trimmed result of `gptload_groups_list`
 against the fake API fixture (synthetic data):
@@ -232,12 +245,12 @@ and remains in force where the host runs approvals — for example, Hermes
 
 ## What it covers
 
-116 typed tools over the 93 control route entries of the pinned release, plus the
-process health route (115 existing names plus the additive `gptload_subscription_quota`
-inventory): server and instance info, groups, channels, model discovery,
-client catalog and profiles, model prices, proxies, credentials and staged OAuth,
-access keys, global settings and redaction, request logs, usage analytics, artifacts,
-change sets, and clone/migration/drift checks.
+116 typed tools over the 93 control route entries of the pinned release, plus the process
+health route. That is the 115 existing names plus the additive
+`gptload_subscription_quota` inventory: server and instance info, groups, channels, model
+discovery, client catalog and profiles, model prices, proxies, credentials and staged
+OAuth, access keys, global settings and redaction, request logs, usage analytics,
+artifacts, change sets, and clone/migration/drift checks.
 
 **Two result shapes, not one.** 85 of the 116 tools return the standard envelope:
 `instance_id`, `operation`, `observed_at`, `provenance`, `effect`, `upstream_version`,
@@ -249,16 +262,13 @@ field would lose the answer — a change preview returns `plan_id`, `approval_st
 `steps` and `reversible`; a diagnosis returns `facts` and `hypotheses`. A client must not
 assume one envelope for every tool.
 
-The discovery frame is bounded: the measured `tools/list` response is about 272.0 KB
-(275,249 bytes of per-tool JSON), down from 993,159 bytes. Removing only the dead
-`Envelope.report` measured 270,648 bytes; the additive journal output fields
-(`mutation_id`, reconciliation identifiers) account for the remaining ~1.4 KB. The old
-payload carried the never-assigned `Envelope.report` field in 84 output schemas; that
-field is gone, while `usage_report.report` remains required and populated. Every tool
-still declares an output schema, the 115 existing names are unchanged, and the one additive
-tool is counted explicitly. The budget test fails if
-the total exceeds 300 KB, any of the 85 envelope schemas exceeds 3,000 bytes, or a usage
-schema exceeds 10,000 bytes.
+The discovery frame is bounded: the per-tool JSON in `tools/list` sums to 277,947 bytes
+(about 271 KiB), down from 993,159 bytes; most of the reduction came from removing the
+never-assigned `Envelope.report` field from 84 output schemas. That field is gone, while
+`usage_report.report` remains required and populated. Every tool still declares an
+output schema, the 115 existing names are unchanged, and the one additive tool is
+counted explicitly. The budget test fails if the total exceeds 300 KB, any of the 85
+envelope schemas exceeds 3,000 bytes, or a usage schema exceeds 10,000 bytes.
 
 Handler-level business failures are MCP tool errors (`isError: true`) with a stable code
 such as `ROLE_DENIED`, `UPSTREAM_VERSION_UNVERIFIED`, `APPROVAL_REQUIRED` or
@@ -284,13 +294,14 @@ admin key upstream and cannot attribute actions to an MCP actor.
 | `secret-operator` | + reveal/download of credentials, access keys and proxies into artifacts |
 
 Tool listing is **not** role-filtered: the server advertises all 116 tools at every
-role and gates the call instead. At `admin`, 109 are callable; the six still refused are
+role and gates the call instead. At `admin`, 110 are callable; the six still refused are
 `proxy_reveal`, `access_key_reveal`, `credential_reveal`, `credential_export`,
 `credentials_export_all` and `stage_oauth_complete`. `secret-operator` is a strict
-superset, not an additive "admin plus secrets" mode. Note that admin can still create or
-rotate an access key; the one-time secret goes to a `0600` artifact and the model sees
-only a mask, but the call's effect is `secret_export` and the artifact is retrievable by
-a local operator.
+superset, not an additive "admin plus secrets" mode. `gptload_log_get` itself is callable
+at every role, but requesting the request body additionally needs `secret-operator`. Note
+that admin can still create or rotate an access key; the one-time secret goes to a `0600`
+artifact and the model sees only a mask, but the call's effect is `secret_export` and the
+artifact is retrievable by a local operator.
 
 Effects are labelled per call: `read`, `local` (plan and artifact bookkeeping, no
 upstream call), `upstream_mutation`, `upstream_destructive`, `external_probe` (may spend
@@ -385,9 +396,9 @@ What the payload guarantees:
   expected-before fingerprints for readable targets and returns a `plan_id`;
   `change_apply` refuses without an approval recorded on this host (`APPROVAL_REQUIRED`)
   unless `policy.allow_unapproved_apply` is set, and writes a journal entry before each
-  step. That setting is explicit delegated authorization: it skips only the extra
-  out-of-chat `gpt-load-mcp approve <plan-id>` step; it does not disable the MCP
-  client's own approval gate. A cancel is terminal and only one apply can claim a
+  step. That setting explicitly delegates consent for the extra out-of-chat
+  `gpt-load-mcp approve <plan-id>` step; it does not disable the MCP client's own
+  approval gate. A cancel is terminal and only one apply can claim a
   plan. Before a step runs,
   apply re-reads a readable target and refuses with `PRECONDITION_FAILED` when the
   fingerprint recorded at preview no longer matches; a failed preflight read is
@@ -419,9 +430,9 @@ What the payload guarantees:
 - **Config parsing fails closed.** Unknown config keys are rejected, a typo cannot
   silently disable a safety setting, and an unknown upstream version blocks writes
   rather than guessing. This does not make this build safe overall — see the
-  known defects below.
+  known limits below.
 
-**Known defects at this commit.**
+**Known limits.**
 
 - Outbound destination validation is literal and read-before-write, not a guarantee.
   Public hostnames are not resolved before use, so a name can resolve to a metadata or
@@ -453,11 +464,9 @@ release requires a re-audit and a new entry in `compat.SupportedReleases`. There
 "assume latest" mode and no silent route probing. Exact coverage, internal-only routes and
 the honest gaps are in [docs/compatibility.md](docs/compatibility.md).
 
-The code supports the full 116-tool surface under `secret-operator`, and
-`tests/stdio` exercises all six secret operations plus OAuth reachability against the fake
-API only. This repository does not change the host's role; the shipped host config stays
-`admin` (109 callable) until a separate activation step rewrites it, restarts, and proves
-`hermes mcp test gpt-load` reports 116 with one gated reveal and admin still denied.
+The code supports the full 116-tool surface under `secret-operator`, and `tests/stdio`
+exercises all six secret operations plus OAuth reachability against the fake API only.
+This repository does not change a host's role; the example configs are starting points.
 
 This is a working implementation, not a production certification. CI runs `gofmt`,
 `go vet`, `go test ./...`, `go test -race ./...`, a build, a catalog check and a
@@ -486,7 +495,7 @@ official MCP SDK; the server negotiates MCP `2024-11-05` … `2025-11-25` over s
 make test        # go test ./...
 make race        # go test -race ./...
 make vet
-make build
+make build VERSION=0.1.2
 make catalog     # regenerate docs/coverage.md
 ```
 
