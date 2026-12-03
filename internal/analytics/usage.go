@@ -88,6 +88,12 @@ type Usage struct {
 	Series           []Bucket          `json:"series"`
 	Distributions    DistributionViews `json:"distributions"`
 	CollectionHealth CollectionHealth  `json:"collection_health"`
+
+	// SummaryAbsent records that the response carried no summary member at
+	// all, so the zero-valued Aggregate is missing data, not observed zero
+	// traffic. Drift lists members this reader did not recognise.
+	SummaryAbsent bool     `json:"summary_absent,omitempty"`
+	Drift         []string `json:"drift,omitempty"`
 }
 
 func Parse(raw []byte) (*Usage, error) {
@@ -96,14 +102,40 @@ func Parse(raw []byte) (*Usage, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&u); err != nil {
 		// Unknown fields are a version-drift signal, not fatal for reading:
-		// fall back to a tolerant decode and report the drift to the caller.
+		// fall back to a tolerant decode and record the drift so callers can
+		// surface it instead of silently pretending the shape is documented.
 		var tolerant Usage
 		if err2 := json.Unmarshal(raw, &tolerant); err2 != nil {
 			return nil, fmt.Errorf("usage response is not the documented shape: %w", err2)
 		}
-		return &tolerant, nil
+		if field := unknownField(err); field != "" {
+			tolerant.Drift = append(tolerant.Drift, "undocumented field "+field+" was ignored")
+		}
+		u = tolerant
+	}
+	var members map[string]json.RawMessage
+	if json.Unmarshal(raw, &members) == nil {
+		if _, ok := members["summary"]; !ok {
+			u.SummaryAbsent = true
+		}
 	}
 	return &u, nil
+}
+
+// unknownField extracts the member name from encoding/json's
+// DisallowUnknownFields error, so drift can be reported rather than guessed.
+func unknownField(err error) string {
+	const marker = `json: unknown field "`
+	msg := err.Error()
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := msg[i+len(marker):]
+	if j := strings.Index(rest, `"`); j >= 0 {
+		return rest[:j]
+	}
+	return ""
 }
 
 // NanoFromString parses the cost string. It rejects exponent notation and
@@ -176,6 +208,10 @@ func intDelta(cur, prev int64) Delta {
 
 func costDelta(cur, prev string) Delta {
 	d := Delta{Current: cur, Previous: prev}
+	if strings.TrimSpace(cur) == "" || strings.TrimSpace(prev) == "" {
+		d.Note = "cost field is absent in one or both windows; delta not computed"
+		return d
+	}
 	c, err1 := NanoFromString(cur)
 	p, err2 := NanoFromString(prev)
 	if err1 != nil || err2 != nil {
@@ -226,20 +262,27 @@ type Comparison struct {
 
 // Compare computes a deterministic period-over-period comparison.
 func Compare(prev, cur Aggregate) Comparison {
-	prevCost, _ := NanoFromString(prev.EstimatedCostNanoUSD)
-	curCost, _ := NanoFromString(cur.EstimatedCostNanoUSD)
+	usd := Delta{Current: CostUSDString(cur.EstimatedCostNanoUSD), Previous: CostUSDString(prev.EstimatedCostNanoUSD)}
+	switch {
+	case strings.TrimSpace(cur.EstimatedCostNanoUSD) == "" || strings.TrimSpace(prev.EstimatedCostNanoUSD) == "":
+		usd.Note = "cost field is absent in one or both windows; delta not computed"
+	default:
+		curCost, err1 := NanoFromString(cur.EstimatedCostNanoUSD)
+		prevCost, err2 := NanoFromString(prev.EstimatedCostNanoUSD)
+		if err1 != nil || err2 != nil {
+			usd.Note = "cost value could not be parsed as integer nano-USD"
+		} else {
+			usd.Absolute = USD(new(big.Int).Sub(curCost, prevCost))
+			usd.Percent = percentBig(curCost, prevCost)
+		}
+	}
 	return Comparison{
 		Requests:  intDelta(cur.RequestCount, prev.RequestCount),
 		Successes: intDelta(cur.SuccessCount, prev.SuccessCount),
 		Failures:  intDelta(cur.FailureCount, prev.FailureCount),
 		Tokens:    intDelta(cur.TotalTokens, prev.TotalTokens),
 		Cost:      costDelta(cur.EstimatedCostNanoUSD, prev.EstimatedCostNanoUSD),
-		CostUSD: Delta{
-			Current:  USD(curCost),
-			Previous: USD(prevCost),
-			Absolute: USD(new(big.Int).Sub(curCost, prevCost)),
-			Percent:  percentBig(curCost, prevCost),
-		},
+		CostUSD:   usd,
 	}
 }
 
@@ -249,8 +292,16 @@ func Compare(prev, cur Aggregate) Comparison {
 func HealthNotes(u *Usage) []string {
 	var notes []string
 	s := u.Summary
-	if s.RequestCount == 0 {
+	if len(u.Drift) > 0 {
+		notes = append(notes, "response contained undocumented field(s) this reader ignored: "+strings.Join(u.Drift, "; ")+
+			"; this is a schema drift signal, so verify the upstream release before trusting the shape")
+	}
+	if u.SummaryAbsent {
+		notes = append(notes, "the response carried no summary object; zero counts below are absent data, not observed zero traffic")
+	} else if s.RequestCount == 0 {
 		notes = append(notes, "no requests in the interval")
+	} else if strings.TrimSpace(s.EstimatedCostNanoUSD) == "" {
+		notes = append(notes, "the summary carried no estimated cost; cost is unknown, not zero")
 	}
 	if s.UsageMissingCount > 0 {
 		notes = append(notes, fmt.Sprintf("%d requests have no usage data and are excluded from token and cost totals", s.UsageMissingCount))

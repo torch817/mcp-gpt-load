@@ -68,29 +68,42 @@ func (a *API) fetchUsage(ctx context.Context, in UsageFilters) (*analytics.Usage
 }
 
 type UsageSummaryOut struct {
-	InstanceID      string                        `json:"instance_id"`
-	ObservedAt      string                        `json:"observed_at"`
-	UpstreamVersion string                        `json:"upstream_version,omitempty"`
-	Interval        analytics.Interval            `json:"interval_utc"`
-	Usage           *analytics.Usage              `json:"usage"`
-	Health          []string                      `json:"data_quality,omitempty"`
-	Distributions   []analytics.DistributionTruth `json:"distribution_interpretation,omitempty"`
-	Notes           []string                      `json:"notes"`
+	InstanceID        string                        `json:"instance_id"`
+	ObservedAt        string                        `json:"observed_at"`
+	UpstreamVersion   string                        `json:"upstream_version,omitempty"`
+	Interval          analytics.Interval            `json:"interval_utc"`
+	RequestedInterval analytics.Interval            `json:"requested_interval_utc"`
+	Filters           map[string]string             `json:"filters,omitempty"`
+	Usage             *analytics.Usage              `json:"usage"`
+	Health            []string                      `json:"data_quality,omitempty"`
+	Distributions     []analytics.DistributionTruth `json:"distribution_interpretation,omitempty"`
+	Notes             []string                      `json:"notes"`
 }
 
 func (a *API) usageSummary(ctx context.Context, in UsageFilters) (UsageSummaryOut, error) {
+	q, err := in.query()
+	if err != nil {
+		return UsageSummaryOut{}, err
+	}
 	usage, instance, version, err := a.fetchUsage(ctx, in)
 	if err != nil {
 		return UsageSummaryOut{}, err
 	}
+	requested := analytics.Interval{FromMS: in.FromMS, ToMS: in.ToMS}
+	health := analytics.HealthNotes(usage)
+	if note := intervalTruthNote(requested, analytics.Interval{FromMS: usage.FromMS, ToMS: usage.ToMS}); note != "" {
+		health = append(health, note)
+	}
 	return UsageSummaryOut{
-		InstanceID:      instance,
-		ObservedAt:      time.Now().UTC().Format(time.RFC3339Nano),
-		UpstreamVersion: version,
-		Interval:        analytics.Interval{FromMS: usage.FromMS, ToMS: usage.ToMS},
-		Usage:           usage,
-		Health:          analytics.HealthNotes(usage),
-		Distributions:   analytics.DescribeDistributions(usage.Distributions),
+		InstanceID:        instance,
+		ObservedAt:        time.Now().UTC().Format(time.RFC3339Nano),
+		UpstreamVersion:   version,
+		Interval:          analytics.Interval{FromMS: usage.FromMS, ToMS: usage.ToMS},
+		RequestedInterval: requested,
+		Filters:           q,
+		Usage:             usage,
+		Health:            health,
+		Distributions:     analytics.DescribeDistributions(usage.Distributions),
 		Notes: []string{
 			"granularity and bucket width are computed by GPT Load; this server never invents granularity/group_by parameters",
 			"cost is an estimate from the price table, not a provider invoice",
@@ -114,14 +127,20 @@ type UsageCompareIn struct {
 }
 
 type UsageCompareOut struct {
-	InstanceID      string               `json:"instance_id"`
-	Current         analytics.Interval   `json:"current_interval_utc"`
-	Previous        analytics.Interval   `json:"previous_interval_utc"`
-	Comparison      analytics.Comparison `json:"comparison"`
-	CurrentSummary  analytics.Aggregate  `json:"current_summary"`
-	PreviousSummary analytics.Aggregate  `json:"previous_summary"`
-	Health          []string             `json:"data_quality,omitempty"`
-	Notes           []string             `json:"notes"`
+	InstanceID        string               `json:"instance_id"`
+	Current           analytics.Interval   `json:"current_interval_utc"`
+	Previous          analytics.Interval   `json:"previous_interval_utc"`
+	RequestedCurrent  analytics.Interval   `json:"requested_current_interval_utc"`
+	RequestedPrevious analytics.Interval   `json:"requested_previous_interval_utc"`
+	CurrentFilters    map[string]string    `json:"current_filters,omitempty"`
+	PreviousFilters   map[string]string    `json:"previous_filters,omitempty"`
+	WindowsOverlap    bool                 `json:"windows_overlap"`
+	OverlapMS         int64                `json:"overlap_ms,omitempty"`
+	Comparison        analytics.Comparison `json:"comparison"`
+	CurrentSummary    analytics.Aggregate  `json:"current_summary"`
+	PreviousSummary   analytics.Aggregate  `json:"previous_summary"`
+	Health            []string             `json:"data_quality,omitempty"`
+	Notes             []string             `json:"notes"`
 }
 
 func (a *API) usageCompare(ctx context.Context, in UsageCompareIn) (UsageCompareOut, error) {
@@ -150,6 +169,15 @@ func (a *API) usageCompare(ctx context.Context, in UsageCompareIn) (UsageCompare
 	prevFilters := curFilters
 	prevFilters.FromMS, prevFilters.ToMS = prevFrom, prevTo
 
+	curQuery, err := curFilters.query()
+	if err != nil {
+		return UsageCompareOut{}, err
+	}
+	prevQuery, err := prevFilters.query()
+	if err != nil {
+		return UsageCompareOut{}, err
+	}
+
 	cur, instance, _, err := a.fetchUsage(ctx, curFilters)
 	if err != nil {
 		return UsageCompareOut{}, err
@@ -158,19 +186,71 @@ func (a *API) usageCompare(ctx context.Context, in UsageCompareIn) (UsageCompare
 	if err != nil {
 		return UsageCompareOut{}, err
 	}
-	return UsageCompareOut{
-		InstanceID:      instance,
-		Current:         analytics.Interval{FromMS: cur.FromMS, ToMS: cur.ToMS},
-		Previous:        analytics.Interval{FromMS: prev.FromMS, ToMS: prev.ToMS},
-		Comparison:      analytics.Compare(prev.Summary, cur.Summary),
-		CurrentSummary:  cur.Summary,
-		PreviousSummary: prev.Summary,
-		Health:          append(analytics.HealthNotes(prev), analytics.HealthNotes(cur)...),
+	requestedCurrent := analytics.Interval{FromMS: curFilters.FromMS, ToMS: curFilters.ToMS}
+	requestedPrevious := analytics.Interval{FromMS: prevFilters.FromMS, ToMS: prevFilters.ToMS}
+	health := append(
+		windowHealth("previous window", requestedPrevious, analytics.Interval{FromMS: prev.FromMS, ToMS: prev.ToMS}, prev),
+		windowHealth("current window", requestedCurrent, analytics.Interval{FromMS: cur.FromMS, ToMS: cur.ToMS}, cur)...)
+	out := UsageCompareOut{
+		InstanceID:        instance,
+		Current:           analytics.Interval{FromMS: cur.FromMS, ToMS: cur.ToMS},
+		Previous:          analytics.Interval{FromMS: prev.FromMS, ToMS: prev.ToMS},
+		RequestedCurrent:  requestedCurrent,
+		RequestedPrevious: requestedPrevious,
+		CurrentFilters:    curQuery,
+		PreviousFilters:   prevQuery,
+		Comparison:        analytics.Compare(prev.Summary, cur.Summary),
+		CurrentSummary:    cur.Summary,
+		PreviousSummary:   prev.Summary,
+		Health:            health,
 		Notes: []string{
 			"both windows are read from /api/usage at call time; the comparison is only as complete as the upstream counters",
 			"a percentage change of \"n/a\" means the previous period had zero for that metric",
 		},
-	}, nil
+	}
+	overlap := minInt64(requestedCurrent.ToMS, requestedPrevious.ToMS) - maxInt64(requestedCurrent.FromMS, requestedPrevious.FromMS)
+	if overlap > 0 {
+		out.WindowsOverlap = true
+		out.OverlapMS = overlap
+		out.Notes = append(out.Notes, fmt.Sprintf(
+			"the comparison windows overlap by %d ms; each delta compares two reads over partly the same interval, so the periods are not independent even though the arithmetic is valid",
+			overlap))
+	}
+	return out, nil
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// windowHealth labels each data-quality note with the window it describes and
+// adds an interval-truth note when the upstream echo is absent or different.
+func windowHealth(label string, requested, echo analytics.Interval, u *analytics.Usage) []string {
+	notes := analytics.HealthNotes(u)
+	out := make([]string, 0, len(notes)+1)
+	for _, note := range notes {
+		out = append(out, label+": "+note)
+	}
+	if note := intervalTruthNote(requested, echo); note != "" {
+		out = append(out, label+": "+note)
+	}
+	return out
+}
+
+// intervalTruthNote compares the requested window with the upstream echo.
+func intervalTruthNote(requested, echo analytics.Interval) string {
+	if echo.FromMS == 0 && echo.ToMS == 0 {
+		return fmt.Sprintf("upstream response omitted from_ms/to_ms; interval_utc is zero. The requested window was %s and is recorded as the requested interval",
+			requested.String())
+	}
+	if echo != requested {
+		return fmt.Sprintf("upstream echoed interval %s, which differs from the requested window %s; interval_utc reflects the upstream echo",
+			echo.String(), requested.String())
+	}
+	return ""
 }
 
 type UsageReportIn struct {
@@ -197,7 +277,10 @@ type UsageReportOut struct {
 	ReportText string            `json:"report_text"`
 	Report     *analytics.Report `json:"report"`
 	Artifact   *artifacts.Meta   `json:"artifact,omitempty"`
-	Warnings   []string          `json:"warnings,omitempty"`
+	// ArtifactError is set when the report was rendered but could not be
+	// persisted; ReportText and Report stay populated.
+	ArtifactError string   `json:"artifact_error,omitempty"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 // renderReport produces the in-band document for a usage report. One payload
@@ -217,6 +300,12 @@ func renderReport(report analytics.Report, format string) ([]byte, string, strin
 }
 
 func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut, error) {
+	if in.DisplayTZ != "" {
+		if _, err := time.LoadLocation(in.DisplayTZ); err != nil {
+			return UsageReportOut{}, toolErr("INVALID_PARAMETER",
+				"display_timezone must be an IANA timezone name (for example Europe/Moscow); %q is not one: %s", in.DisplayTZ, err)
+		}
+	}
 	filters := UsageFilters{
 		InstanceID: in.InstanceID, FromMS: in.FromMS, ToMS: in.ToMS, GroupID: in.GroupID,
 		AccessKeyID: in.AccessKeyID, ChannelID: in.ChannelID, CredentialID: in.CredentialID,
@@ -233,16 +322,22 @@ func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut
 	if format != "json" && format != "markdown" && format != "csv" {
 		return UsageReportOut{}, toolErr("INVALID_PARAMETER", "format must be json, markdown or csv")
 	}
+	requested := analytics.Interval{FromMS: in.FromMS, ToMS: in.ToMS}
+	echoed := analytics.Interval{FromMS: usage.FromMS, ToMS: usage.ToMS}
 	report := analytics.Report{
-		Instance:      instance,
-		GeneratedAt:   time.Now().UTC(),
-		Interval:      analytics.Interval{FromMS: usage.FromMS, ToMS: usage.ToMS},
-		DisplayTZ:     in.DisplayTZ,
-		UpstreamVer:   version,
-		Usage:         usage,
-		Warnings:      analytics.HealthNotes(usage),
-		Distributions: analytics.DescribeDistributions(usage.Distributions),
-		Notes:         []string{"cost is an estimate from the price table, not a provider invoice; for subscription groups it is a reference value of consumed quota, not money charged", "top-5 distributions include an Other aggregate"},
+		Instance:          instance,
+		GeneratedAt:       time.Now().UTC(),
+		Interval:          echoed,
+		RequestedInterval: &requested,
+		DisplayTZ:         in.DisplayTZ,
+		UpstreamVer:       version,
+		Usage:             usage,
+		Warnings:          analytics.HealthNotes(usage),
+		Distributions:     analytics.DescribeDistributions(usage.Distributions),
+		Notes:             []string{"cost is an estimate from the price table, not a provider invoice; for subscription groups it is a reference value of consumed quota, not money charged", "top-5 distributions include an Other aggregate", "display_timezone is an informational label; every timestamp in this report is UTC"},
+	}
+	if note := intervalTruthNote(requested, echoed); note != "" {
+		report.Warnings = append(report.Warnings, note)
 	}
 	report.Filters = map[string]string{}
 	if in.GroupID != nil {
@@ -283,7 +378,10 @@ func (a *API) usageReport(ctx context.Context, in UsageReportIn) (UsageReportOut
 		Redacted: true, Note: "usage report " + ext,
 	})
 	if err != nil {
-		return UsageReportOut{}, toolErr("ARTIFACT_WRITE_FAILED", "%s", err.Error())
+		out.ArtifactError = "ARTIFACT_WRITE_FAILED"
+		out.Warnings = append(out.Warnings, "the report was rendered but not persisted: "+err.Error()+
+			". report_text and report are returned inline, and no artifact exists for this call")
+		return out, nil
 	}
 	out.Artifact = &meta
 	return out, nil
@@ -354,7 +452,7 @@ func (a *API) routeInspect(ctx context.Context, in RouteInspectIn) (RouteInspect
 		Protocol         string       `json:"protocol"`
 		Operation        string       `json:"operation"`
 		RouteRequirement string       `json:"route_requirement"`
-		ExternalModel    string       `json:"external_model"`
+		ExternalModel    *string      `json:"external_model"`
 		AccessKey        any          `json:"access_key"`
 		Routable         bool         `json:"routable"`
 		ReasonCode       string       `json:"reason_code"`
@@ -364,16 +462,30 @@ func (a *API) routeInspect(ctx context.Context, in RouteInspectIn) (RouteInspect
 		return RouteInspectOut{}, toolErr("RESPONSE_SHAPE", "route/inspect does not match rc.67: %s", err.Error())
 	}
 	stale := time.Since(time.UnixMilli(raw.ObservedAtMS)) > 30*time.Second
+	echoedModel := ""
+	if raw.ExternalModel != nil {
+		echoedModel = *raw.ExternalModel
+	}
 	out := RouteInspectOut{
 		InstanceID: env.InstanceID, ObservedAt: env.ObservedAt, ObservedAtMS: raw.ObservedAtMS,
 		SnapshotRevision: raw.SnapshotRevision, RouteStrategy: raw.RouteStrategy,
 		Protocol: raw.Protocol, Operation: raw.Operation, RouteRequirement: raw.RouteRequirement,
-		ExternalModel: raw.ExternalModel, AccessKey: raw.AccessKey, Routable: raw.Routable,
+		ExternalModel: echoedModel, AccessKey: raw.AccessKey, Routable: raw.Routable,
 		ReasonCode: raw.ReasonCode, Groups: raw.Groups, Stale: stale,
 		Notes: []string{
 			"this explains the snapshot observed at observed_at_ms; it is not a simulator and not a model request",
 			"cooldown and weights are point-in-time: the next request may select differently",
 		},
+	}
+	if raw.Protocol != "" && raw.Protocol != in.Protocol {
+		out.Notes = append(out.Notes, fmt.Sprintf(
+			"upstream echoed protocol %q for the requested %q; the snapshot describes the echoed operation, not the request this tool sent",
+			raw.Protocol, in.Protocol))
+	}
+	if raw.ExternalModel != nil && *raw.ExternalModel != in.ExternalModel {
+		out.Notes = append(out.Notes, fmt.Sprintf(
+			"upstream echoed external_model %q for the requested %q; the snapshot describes the echoed model",
+			*raw.ExternalModel, in.ExternalModel))
 	}
 	if stale {
 		out.Notes = append(out.Notes, fmt.Sprintf("snapshot is older than 30s (observed_at_ms=%d); re-read before acting", raw.ObservedAtMS))
@@ -389,11 +501,15 @@ type RouteMatrixIn struct {
 }
 
 type RouteMatrixOut struct {
-	InstanceID string            `json:"instance_id"`
-	Protocol   string            `json:"protocol"`
-	Rows       []RouteInspectOut `json:"rows"`
-	Revisions  []uint64          `json:"snapshot_revisions"`
-	Warnings   []string          `json:"warnings"`
+	InstanceID    string            `json:"instance_id"`
+	Protocol      string            `json:"protocol"`
+	Rows          []RouteInspectOut `json:"rows"`
+	Revisions     []uint64          `json:"snapshot_revisions"`
+	RequestedRows int               `json:"requested_rows"`
+	CompletedRows int               `json:"completed_rows"`
+	FailedRows    int               `json:"failed_rows"`
+	Complete      bool              `json:"complete"`
+	Warnings      []string          `json:"warnings"`
 }
 
 func (a *API) routeMatrix(ctx context.Context, in RouteMatrixIn) (RouteMatrixOut, error) {
@@ -412,7 +528,7 @@ func (a *API) routeMatrix(ctx context.Context, in RouteMatrixIn) (RouteMatrixOut
 	if combos > limit {
 		return RouteMatrixOut{}, toolErr("LIMIT_EXCEEDED", "route matrix would call %d combinations; limit is %d", combos, limit)
 	}
-	out := RouteMatrixOut{InstanceID: in.InstanceID, Protocol: in.Protocol}
+	out := RouteMatrixOut{InstanceID: in.InstanceID, Protocol: in.Protocol, RequestedRows: combos}
 	seen := map[uint64]bool{}
 	for _, model := range in.Models {
 		for _, key := range in.AccessKeyIDs {
@@ -431,6 +547,14 @@ func (a *API) routeMatrix(ctx context.Context, in RouteMatrixIn) (RouteMatrixOut
 	}
 	if len(out.Revisions) > 1 {
 		out.Warnings = append(out.Warnings, "rows came from more than one snapshot revision: the configuration changed during the matrix")
+	}
+	out.CompletedRows = len(out.Rows)
+	out.FailedRows = out.RequestedRows - out.CompletedRows
+	out.Complete = out.FailedRows == 0
+	if !out.Complete {
+		out.Warnings = append(out.Warnings, fmt.Sprintf(
+			"%d of %d requested model/key rows failed and are absent from rows; this matrix is incomplete",
+			out.FailedRows, out.RequestedRows))
 	}
 	return out, nil
 }
@@ -452,7 +576,14 @@ type ImpactOut struct {
 
 func (a *API) changeImpact(ctx context.Context, in ImpactIn) (ImpactOut, error) {
 	out := ImpactOut{InstanceID: in.InstanceID}
-	if in.Models != nil {
+	if len(in.Models) == 0 {
+		out.Facts = append(out.Facts, Fact{Source: "change_impact",
+			Fact: "no models supplied; route checks were skipped, so this call says nothing about model routability"})
+		if len(in.AccessKeyIDs) > 0 {
+			out.Warnings = append(out.Warnings,
+				"access_key_ids were supplied without models; no route check ran. Pass models to inspect their routes")
+		}
+	} else {
 		matrix, err := a.routeMatrix(ctx, RouteMatrixIn{
 			InstanceID: in.InstanceID, Protocol: in.Protocol, Models: in.Models, AccessKeyIDs: in.AccessKeyIDs,
 		})

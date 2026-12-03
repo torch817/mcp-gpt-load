@@ -1,6 +1,6 @@
 GO        ?= go
 BIN       := dist/gpt-load-mcp
-VERSION   ?= 0.1.0
+VERSION   ?= 0.1.1
 LDFLAGS   := -s -w -X main.Version=$(VERSION)
 
 .PHONY: all build test race vet fmt catalog secret-scan clean

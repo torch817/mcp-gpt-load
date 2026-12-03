@@ -159,6 +159,10 @@ type Server struct {
 	// FailReads makes the next N GETs on a path fail with 503.
 	FailReads map[string]int
 	Usage     *UsageFixture
+	// UsageSequence, when non-empty, supplies one usage fixture per GET /usage
+	// call in order, then falls back to Usage. It lets a two-window comparison
+	// see different counters without a bespoke handler.
+	UsageSequence []*UsageFixture
 	// HomeSubscriptionItems lists credential ids shown by the home widget
 	// fixture, in order. It is capped at four like the real endpoint.
 	HomeSubscriptionItems []uint64
@@ -424,7 +428,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	case path == "/models/client-catalog" && r.Method == "PUT":
 		writeData(w, map[string]any{"ok": true})
 	case path == "/models/profile" && r.Method == "GET":
-		writeData(w, map[string]any{"items": []any{}})
+		q := r.URL.Query()
+		models, hasModel := q["model"]
+		if len(q) != 1 || !hasModel || len(models) != 1 || models[0] == "" {
+			writeErr(w, 400, "BAD_REQUEST", "exactly one model query parameter is required")
+			return
+		}
+		profile := map[string]any{
+			"display_name": models[0], "description": "fixture profile",
+			"context_window": 200000, "auto_compact_token_limit": 180000,
+			"supported_reasoning_levels": []any{"low", "medium", "high"},
+			"default_reasoning_level":    "medium",
+			"input_modalities":           []any{"text"},
+			"service_tiers":              []any{"default"},
+		}
+		writeData(w, map[string]any{
+			"client_model": models[0], "automatic": profile,
+			"overrides": map[string]any{}, "effective": profile, "has_overrides": false,
+		})
 	case path == "/models/profile" && r.Method == "PUT":
 		writeData(w, map[string]any{"ok": true})
 	case path == "/access-keys/options" && r.Method == "GET":
@@ -1001,6 +1022,22 @@ func (s *Server) handlePrice(w http.ResponseWriter, r *http.Request, path string
 	}
 }
 
+func (s *Server) nextUsageFixture() *UsageFixture {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.UsageSequence) > 0 {
+		next := s.UsageSequence[0]
+		s.UsageSequence = s.UsageSequence[1:]
+		if next != nil {
+			return next
+		}
+	}
+	if s.Usage == nil {
+		return &UsageFixture{}
+	}
+	return s.Usage
+}
+
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	allowed := map[string]bool{"from_ms": true, "to_ms": true, "group_id": true, "access_key_id": true, "channel_id": true, "credential_id": true, "upstream_model": true}
@@ -1012,7 +1049,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	from := int64(atoiDefault(q.Get("from_ms"), 0))
 	to := int64(atoiDefault(q.Get("to_ms"), 0))
-	u := s.Usage
+	u := s.nextUsageFixture()
 	summary := map[string]any{
 		"request_count": u.RequestCount, "success_count": u.SuccessCount, "failure_count": u.FailureCount,
 		"uncached_input_tokens": 5000, "cache_read_tokens": 100, "cache_write_5m_tokens": 10,

@@ -42,6 +42,33 @@ func (a *API) modelsList(ctx context.Context, in ModelsListIn) (Envelope, error)
 	if err != nil {
 		return Envelope{}, err
 	}
+	var doc struct {
+		Items      []json.RawMessage `json:"items"`
+		Pagination *Pagination       `json:"pagination"`
+		Total      int64             `json:"total"`
+		Page       int64             `json:"page"`
+		PageSize   int64             `json:"page_size"`
+	}
+	if err := json.Unmarshal(env.RawData(), &doc); err != nil {
+		return Envelope{}, toolErr("RESPONSE_SHAPE", "model collection does not match rc.67: %s", err.Error())
+	}
+	page := Pagination{Page: doc.Page, PageSize: doc.PageSize, TotalItems: doc.Total}
+	if doc.Pagination != nil {
+		page = *doc.Pagination
+	} else if page.PageSize > 0 && page.TotalItems > 0 {
+		page.TotalPages = (page.TotalItems + page.PageSize - 1) / page.PageSize
+	}
+	env.Pagination = &page
+	env.Completeness = collectionCompleteness("project_models", len(doc.Items), page, in.PageSize)
+	if in.GroupStatus == "" {
+		env.Completeness.DataQuality = append([]string{
+			"group_status filter: enabled (upstream default; models that exist only in disabled groups are hidden); pass group_status=all to include them",
+		}, env.Completeness.DataQuality...)
+	} else {
+		env.Completeness.DataQuality = append([]string{
+			"group_status filter: group_status=" + in.GroupStatus + " (requested)",
+		}, env.Completeness.DataQuality...)
+	}
 	return *env, nil
 }
 
@@ -159,8 +186,19 @@ func (a *API) clientCatalogUpdate(ctx context.Context, in ClientCatalogIn) (Enve
 	return *env, nil
 }
 
-func (a *API) modelProfileGet(ctx context.Context, in InstanceIn) (Envelope, error) {
-	env, err := a.read(ctx, in.InstanceID, "control.models.profile.get", nil, nil)
+// ModelProfileGetIn mirrors rc.67/rc.68 GET /models/profile, which requires
+// exactly one model query parameter and answers with a single profile DTO.
+type ModelProfileGetIn struct {
+	InstanceID  string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
+	ClientModel string `json:"client_model" jsonschema:"required; the model whose profile is read (rc.67/rc.68 reject a request without exactly one model query)"`
+}
+
+func (a *API) modelProfileGet(ctx context.Context, in ModelProfileGetIn) (Envelope, error) {
+	if err := requireNonEmpty("client_model", in.ClientModel); err != nil {
+		return Envelope{}, err
+	}
+	q := map[string]string{"model": in.ClientModel}
+	env, err := a.read(ctx, in.InstanceID, "control.models.profile.get", nil, toValues(q))
 	if err != nil {
 		return Envelope{}, err
 	}
@@ -183,7 +221,8 @@ func (a *API) modelProfileUpdate(ctx context.Context, in ModelProfileUpdateIn) (
 	} else {
 		body["overrides"] = nil
 	}
-	env, err := a.mutate(ctx, in.InstanceID, "control.models.profile.update", nil, body, "", "control.models.profile.get", nil)
+	env, err := a.mutate(ctx, in.InstanceID, "control.models.profile.update", nil, body, "",
+		"control.models.profile.get", map[string]string{"model": in.ClientModel})
 	if err != nil {
 		return Envelope{}, err
 	}
@@ -227,8 +266,8 @@ func RegisterModels(s *mcp.Server, a *API) []string {
 		Annotations: mutating(false, false),
 	}, a.clientCatalogUpdate)
 	add(s, &mcp.Tool{
-		Name: "gptload_model_profile_get", Title: "Get model profiles",
-		Description: "Return automatic/effective client model profiles and overrides.",
+		Name: "gptload_model_profile_get", Title: "Get a model profile",
+		Description: "Return the automatic/effective profile and overrides for one client model. The model is required: rc.67/rc.68 GET /models/profile rejects a request without exactly one model query.",
 		Annotations: readOnly(),
 	}, a.modelProfileGet)
 	add(s, &mcp.Tool{

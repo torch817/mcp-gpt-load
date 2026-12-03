@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -33,6 +34,33 @@ func (a *API) modelPricesList(ctx context.Context, in ModelPricesListIn) (Envelo
 	env, err := a.read(ctx, in.InstanceID, "control.model-prices.list", nil, q)
 	if err != nil {
 		return Envelope{}, err
+	}
+	var doc struct {
+		Items      []json.RawMessage `json:"items"`
+		Pagination *Pagination       `json:"pagination"`
+		Total      int64             `json:"total"`
+		Page       int64             `json:"page"`
+		PageSize   int64             `json:"page_size"`
+	}
+	if err := json.Unmarshal(env.RawData(), &doc); err != nil {
+		return Envelope{}, toolErr("RESPONSE_SHAPE", "model price collection does not match rc.67: %s", err.Error())
+	}
+	page := Pagination{Page: doc.Page, PageSize: doc.PageSize, TotalItems: doc.Total}
+	if doc.Pagination != nil {
+		page = *doc.Pagination
+	} else if page.PageSize > 0 && page.TotalItems > 0 {
+		page.TotalPages = (page.TotalItems + page.PageSize - 1) / page.PageSize
+	}
+	env.Pagination = &page
+	env.Completeness = collectionCompleteness("model_prices", len(doc.Items), page, in.PageSize)
+	if in.Usage == "" {
+		env.Completeness.DataQuality = append([]string{
+			"usage filter: in_use (upstream default; only prices referenced by a group are returned); pass usage=all to include unreferenced prices",
+		}, env.Completeness.DataQuality...)
+	} else {
+		env.Completeness.DataQuality = append([]string{
+			"usage filter: usage=" + in.Usage + " (requested)",
+		}, env.Completeness.DataQuality...)
 	}
 	return *env, nil
 }

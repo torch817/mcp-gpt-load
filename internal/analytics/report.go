@@ -24,17 +24,20 @@ func (i Interval) String() string {
 
 // Report is a deterministic, self-describing usage report.
 type Report struct {
-	Instance      string              `json:"instance"`
-	GeneratedAt   time.Time           `json:"generated_at"`
-	Interval      Interval            `json:"interval_utc"`
-	DisplayTZ     string              `json:"display_timezone"`
-	Filters       map[string]string   `json:"filters,omitempty"`
-	UpstreamVer   string              `json:"upstream_version,omitempty"`
-	Usage         *Usage              `json:"usage"`
-	Comparison    *Comparison         `json:"comparison,omitempty"`
-	Warnings      []string            `json:"warnings,omitempty"`
-	Distributions []DistributionTruth `json:"distributions,omitempty"`
-	Notes         []string            `json:"notes,omitempty"`
+	Instance    string            `json:"instance"`
+	GeneratedAt time.Time         `json:"generated_at"`
+	Interval    Interval          `json:"interval_utc"`
+	DisplayTZ   string            `json:"display_timezone"`
+	Filters     map[string]string `json:"filters,omitempty"`
+	// RequestedInterval is the window this server asked for. Interval is the
+	// upstream echo, so a reader can see when the two disagree.
+	RequestedInterval *Interval           `json:"requested_interval_utc,omitempty"`
+	UpstreamVer       string              `json:"upstream_version,omitempty"`
+	Usage             *Usage              `json:"usage"`
+	Comparison        *Comparison         `json:"comparison,omitempty"`
+	Warnings          []string            `json:"warnings,omitempty"`
+	Distributions     []DistributionTruth `json:"distributions,omitempty"`
+	Notes             []string            `json:"notes,omitempty"`
 }
 
 // JSON renders the report as the canonical machine form.
@@ -47,8 +50,11 @@ func (r Report) Markdown() string {
 	fmt.Fprintf(&b, "# GPT Load usage report — %s\n\n", r.Instance)
 	fmt.Fprintf(&b, "- Generated: %s\n", r.GeneratedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "- Interval (UTC): %s\n", r.Interval.String())
+	if r.RequestedInterval != nil && *r.RequestedInterval != r.Interval {
+		fmt.Fprintf(&b, "- Requested interval (UTC): %s\n", r.RequestedInterval.String())
+	}
 	if r.DisplayTZ != "" {
-		fmt.Fprintf(&b, "- Display timezone: %s\n", r.DisplayTZ)
+		fmt.Fprintf(&b, "- Display timezone label: %s (informational only; all timestamps are UTC)\n", r.DisplayTZ)
 	}
 	if r.UpstreamVer != "" {
 		fmt.Fprintf(&b, "- Upstream version: %s\n", r.UpstreamVer)
@@ -80,7 +86,7 @@ func (r Report) Markdown() string {
 		{"Output tokens", fmt.Sprintf("%d", s.OutputTokens)},
 		{"Total tokens", fmt.Sprintf("%d", s.TotalTokens)},
 		{"Estimated cost (nano-USD)", s.EstimatedCostNanoUSD},
-		{"Estimated cost (USD, estimated)", CostUSDString(s.EstimatedCostNanoUSD)},
+		{"Estimated cost (USD, estimated)", costUSDDisplay(s.EstimatedCostNanoUSD)},
 		{"Usage missing", fmt.Sprintf("%d", s.UsageMissingCount)},
 		{"Partial usage", fmt.Sprintf("%d", s.PartialCount)},
 		{"Unpriced requests", fmt.Sprintf("%d", s.UnpricedRequestCount)},
@@ -137,14 +143,26 @@ func mustNano(s string) *big.Int {
 	return v
 }
 
-// CostUSDString renders nano-USD as USD and never hides a parse failure behind
-// a zero.
+// CostUSDString renders nano-USD as USD and never hides a parse failure or an
+// absent field behind a zero.
 func CostUSDString(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
 	n, err := NanoFromString(raw)
 	if err != nil {
 		return "unparsed(" + raw + ")"
 	}
 	return USD(n)
+}
+
+// costUSDDisplay is the human-facing cost cell: an absent upstream cost is
+// unknown, not zero, and a malformed one is shown verbatim.
+func costUSDDisplay(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "unknown (cost field absent)"
+	}
+	return CostUSDString(raw)
 }
 
 // CSV renders a header-plus-metric table. Every cell is guarded against
@@ -175,6 +193,17 @@ func (r Report) CSV() ([]byte, error) {
 	add("partial_count", fmt.Sprintf("%d", s.PartialCount))
 	add("unpriced_request_count", fmt.Sprintf("%d", s.UnpricedRequestCount))
 	add("pricing_partial_count", fmt.Sprintf("%d", s.PricingPartialCount))
+	for i, warning := range r.Warnings {
+		add(fmt.Sprintf("data_quality_%d", i+1), warning)
+	}
+	for i, note := range r.Notes {
+		add(fmt.Sprintf("note_%d", i+1), note)
+	}
+	for _, d := range r.Distributions {
+		add("distribution:"+d.Dimension+"/"+d.Metric, fmt.Sprintf(
+			"items=%d top_limit=%d truncated=%t other_present=%t; %s",
+			d.ItemCount, d.TopLimit, d.Truncated, d.OtherPresent, d.Interpretation))
+	}
 	for _, rec := range records {
 		if err := w.Write(rec); err != nil {
 			return nil, err

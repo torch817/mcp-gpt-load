@@ -531,6 +531,12 @@ func requireNonEmpty(name, v string) error {
 // that differs from the request is reported instead of assumed away.
 func collectionCompleteness(scope string, records int, p Pagination, requestedPageSize int) *Completeness {
 	c := &Completeness{Scope: scope, Records: int64(records)}
+	if p.Page == 0 && p.PageSize == 0 && p.TotalItems == 0 && p.TotalPages == 0 && records > 0 {
+		c.Partial = true
+		c.DataQuality = append(c.DataQuality,
+			"the response carried no pagination member; coverage cannot be established, so this is not claimed as the whole collection")
+		return c
+	}
 	if p.TotalPages > 1 {
 		c.Partial = true
 		c.Truncated = p.Page < p.TotalPages

@@ -92,6 +92,11 @@ func (a *API) credentialGet(ctx context.Context, in CredentialIn) (Envelope, err
 	if err != nil {
 		return Envelope{}, err
 	}
+	warnings, err := augmentCredentialDetail(env)
+	if err != nil {
+		return Envelope{}, err
+	}
+	env.Warnings = append(env.Warnings, warnings...)
 	return *env, nil
 }
 
@@ -341,9 +346,11 @@ func (a *API) credentialQuotaHistory(ctx context.Context, in QuotaHistoryIn) (En
 	if err != nil {
 		return Envelope{}, err
 	}
-	if err := augmentQuotaHistory(env); err != nil {
+	derivationWarnings, err := augmentQuotaHistory(env)
+	if err != nil {
 		return Envelope{}, err
 	}
+	env.Warnings = append(env.Warnings, derivationWarnings...)
 	env.Warnings = append(env.Warnings,
 		"used_basis_points is the native unit: hundredths of a percent (250 = 2.5%). used_percent is derived from it; window_kind is derived from window_seconds, never from the upstream id/label_key")
 	return *env, nil
@@ -351,12 +358,16 @@ func (a *API) credentialQuotaHistory(ctx context.Context, in QuotaHistoryIn) (En
 
 // augmentQuotaHistory adds derived, non-destructive fields to the upstream
 // quota history document: the window kind from window_seconds and a percent
-// reading of each basis-point sample. Unknown fields are preserved.
-func augmentQuotaHistory(env *Envelope) error {
+// reading of each basis-point sample. Unknown fields and the raw values are
+// preserved; a string-encoded number is accepted with an explicit drift note.
+func augmentQuotaHistory(env *Envelope) ([]string, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(env.RawData(), &doc); err != nil {
-		return toolErr("RESPONSE_SHAPE", "quota history does not match rc.67: %s", err.Error())
+		return nil, toolErr("RESPONSE_SHAPE", "quota history does not match rc.67: %s", err.Error())
 	}
+	var warnings []string
+	missingSeconds := false
+	missingBasis := false
 	rawWindows, ok := doc["windows"].([]any)
 	if !ok {
 		rawWindows = []any{}
@@ -367,9 +378,19 @@ func augmentQuotaHistory(env *Envelope) error {
 			continue
 		}
 		var seconds *int64
-		if value, ok := window["window_seconds"].(float64); ok {
-			converted := int64(value)
-			seconds = &converted
+		if raw, exists := window["window_seconds"]; exists {
+			if value, ok, stringEncoded := numericFloat(raw); ok {
+				converted := int64(value)
+				seconds = &converted
+				if stringEncoded {
+					warnings = append(warnings, "window_seconds was string-encoded; window_kind was derived from its numeric value (upstream contract drift)")
+				}
+			} else {
+				warnings = append(warnings, "window_seconds is present but not numeric; window_kind was not derived")
+			}
+		} else if !missingSeconds {
+			missingSeconds = true
+			warnings = append(warnings, "window_seconds is absent; window_kind is unknown")
 		}
 		window["window_kind"] = windowKind(seconds)
 		if label := periodLabel(seconds); label != "" {
@@ -384,13 +405,100 @@ func augmentQuotaHistory(env *Envelope) error {
 			if !ok {
 				continue
 			}
-			if basis, ok := point["used_basis_points"].(float64); ok {
-				point["used_percent"] = basis / 100
+			if raw, exists := point["used_basis_points"]; exists {
+				if basis, ok, stringEncoded := numericFloat(raw); ok {
+					point["used_percent"] = basis / 100
+					if stringEncoded {
+						warnings = append(warnings, "used_basis_points was string-encoded; used_percent was derived from its numeric value (upstream contract drift)")
+					}
+				} else {
+					warnings = append(warnings, "used_basis_points is present but not numeric; used_percent was not derived")
+				}
+			} else if !missingBasis {
+				missingBasis = true
+				warnings = append(warnings, "used_basis_points is absent; used_percent was not derived")
 			}
 		}
 	}
 	env.SetData(mustJSON(doc))
-	return nil
+	return warnings, nil
+}
+
+// numericFloat accepts the JSON number shape and a string-encoded decimal,
+// reporting whether the value arrived as a string (contract drift).
+func numericFloat(v any) (float64, bool, bool) {
+	switch typed := v.(type) {
+	case float64:
+		return typed, true, false
+	case json.Number:
+		value, err := typed.Float64()
+		return value, err == nil, false
+	case string:
+		value, err := strconv.ParseFloat(strings.TrimSpace(typed), 64)
+		return value, err == nil, true
+	default:
+		return 0, false, false
+	}
+}
+
+// augmentCredentialDetail keeps the raw credential detail document intact and
+// adds the semantics the sibling quota tools already state: window kind and
+// percent readings for quota windows, and a warning that estimated reference
+// cost is quota consumption, not money charged.
+func augmentCredentialDetail(env *Envelope) ([]string, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(env.RawData(), &doc); err != nil {
+		return nil, toolErr("RESPONSE_SHAPE", "credential detail does not match rc.67: %s", err.Error())
+	}
+	var warnings []string
+	referenceCost := false
+	stringWindows := false
+	stringBasis := false
+	var walk func(any)
+	walk = func(v any) {
+		switch typed := v.(type) {
+		case map[string]any:
+			if raw, exists := typed["window_seconds"]; exists {
+				if value, ok, stringEncoded := numericFloat(raw); ok {
+					seconds := int64(value)
+					typed["window_kind"] = windowKind(&seconds)
+					if label := periodLabel(&seconds); label != "" {
+						typed["period_label"] = label
+					}
+					stringWindows = stringWindows || stringEncoded
+				}
+			}
+			if raw, exists := typed["used_basis_points"]; exists {
+				if basis, ok, stringEncoded := numericFloat(raw); ok {
+					typed["used_percent"] = basis / 100
+					stringBasis = stringBasis || stringEncoded
+				}
+			}
+			if _, exists := typed["estimated_reference_cost_nano_usd"]; exists {
+				referenceCost = true
+			}
+			for _, child := range typed {
+				walk(child)
+			}
+		case []any:
+			for _, child := range typed {
+				walk(child)
+			}
+		}
+	}
+	walk(doc)
+	env.SetData(mustJSON(doc))
+	if referenceCost {
+		warnings = append(warnings,
+			"estimated_reference_cost_nano_usd is a reference value for the subscription quota that was consumed, not an invoice and not money charged; per-window separation of that value is in gptload_subscription_quota")
+	}
+	if stringWindows {
+		warnings = append(warnings, "window_seconds was string-encoded; window_kind was derived from its numeric value (upstream contract drift)")
+	}
+	if stringBasis {
+		warnings = append(warnings, "used_basis_points was string-encoded; used_percent was derived from its numeric value (upstream contract drift)")
+	}
+	return warnings, nil
 }
 
 type ResetCreditIn struct {

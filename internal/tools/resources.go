@@ -33,7 +33,22 @@ func RegisterResources(s *mcp.Server, a *API) error {
 					return nil, err
 				}
 				if len(encoded) > 256*1024 {
-					encoded = append(encoded[:256*1024], []byte("\n… truncated at 256 KiB")...)
+					// The resource is declared application/json, so a byte slice
+					// plus a text suffix would hand the client invalid JSON. Emit
+					// a valid, machine-readable refusal instead: the document is
+					// too large for this convenience resource, use the tools.
+					wrapper := map[string]any{
+						"truncated":      true,
+						"error":          "resource_document_too_large",
+						"limit_bytes":    256 * 1024,
+						"document_bytes": len(encoded),
+						"resource":       req.Params.URI,
+						"message":        "the resource document exceeds 256 KiB and was not embedded; read the underlying tools (for example gptload_channels_list and gptload_models_list) instead of treating this envelope as the document",
+					}
+					encoded, err = json.MarshalIndent(wrapper, "", "  ")
+					if err != nil {
+						return nil, err
+					}
 				}
 				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{
 					URI: req.Params.URI, MIMEType: "application/json", Text: string(encoded),

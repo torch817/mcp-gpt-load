@@ -30,7 +30,7 @@ type AccessKeysListIn struct {
 	InstanceID string  `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	Q          string  `json:"q,omitempty" jsonschema:"search text"`
 	Status     string  `json:"status,omitempty" jsonschema:"active|disabled"`
-	Sort       string  `json:"sort,omitempty" jsonschema:"updated_desc|cost_desc|expires_asc|rpm_peak_desc"`
+	Sort       string  `json:"sort,omitempty" jsonschema:"updated_desc|cost_desc|expires_asc; the classic /access-keys route rejects rpm_peak_desc, which only /modern/access-keys accepts"`
 	GroupID    *uint64 `json:"group_id,omitempty" jsonschema:"filter by group id"`
 	Expiry     string  `json:"expiry,omitempty" jsonschema:"never|active|expired"`
 	Page       int     `json:"page,omitempty"`
@@ -56,7 +56,7 @@ func (a *API) accessKeysList(ctx context.Context, in AccessKeysListIn) (Envelope
 		return Envelope{}, toolErr("RESPONSE_SHAPE", "access key collection does not match rc.67: %s", err.Error())
 	}
 	env.Pagination = &coll.Pagination
-	env.Completeness = &Completeness{Scope: "access_keys", Records: int64(len(coll.Items))}
+	env.Completeness = collectionCompleteness("access_keys", len(coll.Items), coll.Pagination, in.PageSize)
 	return *env, nil
 }
 

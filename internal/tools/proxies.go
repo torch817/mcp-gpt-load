@@ -38,8 +38,17 @@ func (a *API) proxiesList(ctx context.Context, in ProxiesListIn) (Envelope, erro
 	if err := json.Unmarshal(env.RawData(), &list); err != nil {
 		return Envelope{}, toolErr("RESPONSE_SHAPE", "proxy list does not match rc.67: %s", err.Error())
 	}
-	env.Pagination = &Pagination{Page: list.Page, PageSize: list.PageSize, TotalItems: list.Total}
-	env.Completeness = &Completeness{Scope: "proxies", Records: int64(len(list.Items))}
+	pageSize := list.PageSize
+	if pageSize == 0 {
+		pageSize = int64(in.PageSize)
+	}
+	totalPages := int64(0)
+	if pageSize > 0 && list.Total > 0 {
+		totalPages = (list.Total + pageSize - 1) / pageSize
+	}
+	page := Pagination{Page: list.Page, PageSize: pageSize, TotalItems: list.Total, TotalPages: totalPages}
+	env.Pagination = &page
+	env.Completeness = collectionCompleteness("proxies", len(list.Items), page, in.PageSize)
 	return *env, nil
 }
 

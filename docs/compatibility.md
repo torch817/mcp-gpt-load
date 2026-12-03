@@ -244,6 +244,64 @@ observed allowlists and do not invent filters:
 `/api/usage` computes granularity server-side; this server never sends
 `granularity`/`group_by`/`order_by`.
 
+## Read completeness and truth fields
+
+Every read tool states what it actually covers. The fields are additive; an absent
+field never means "complete":
+
+* `gptload_logs_list` derives `completeness` from upstream `pagination`; cursor mode
+  (no `page`, response carries `next_cursor`) is marked `partial` and `truncated`, and
+  no zeroed `pagination` object is emitted. Use `page`/`page_size` for page mode.
+* `gptload_access_keys_list`, `gptload_proxies_list`, `gptload_model_prices_list`,
+  `gptload_models_list` and `gptload_groups_list`/`gptload_credentials_list` report
+  `partial`/`truncated` plus a page note. Proxies derive `total_pages` from
+  `total/page_size` because the upstream list omits it.
+* `gptload_model_prices_list` states the applied `usage` filter and names the upstream
+  default `usage=in_use` (only prices referenced by a group). `gptload_models_list`
+  states the applied `group_status` and names the default `enabled` (models of disabled
+  groups are hidden). Neither default is presented as "all".
+* `gptload_home_dashboard` marks `access_keys` as the active-only subset;
+  `gptload_home_statistics` marks rankings as top-5 with no total/Other bucket and the
+  default 24h range.
+* A response without a `pagination` member is not claimed complete: shared collection
+  completeness marks it partial instead of reading a zero value as "one page".
+* `gptload_audit_log` and `gptload_artifacts_list` report `available`/`matched`,
+  `truncated` and `omitted` when their local newest-N cap drops records.
+* MCP resources (`capabilities`, `health`, `catalog`) are declared `application/json`.
+  A document over 256 KiB is replaced by a valid JSON envelope
+  (`truncated: true`, `error: resource_document_too_large`, byte counts); it is never
+  byte-sliced into invalid JSON. Read the underlying tools for the full document.
+* `gptload_usage_summary` echoes the applied `filters` and the
+  `requested_interval_utc`, separately from the upstream `interval_utc`. An absent or
+  different upstream echo is a `data_quality` note, never silently relabelled.
+  `gptload_usage_compare` labels each note with `previous window`/`current window`, and
+  a valid overlapping comparison is accepted but carries `windows_overlap`,
+  `overlap_ms` and a note that the periods are not independent. Overlap is not rejected.
+* An absent usage `summary` is `summary_absent: true` and reads as missing data, not as
+  observed zero traffic. An absent cost string renders as unknown, never `0.0`. An
+  unknown usage member is decoded tolerantly and listed under `drift` with a data-quality
+  note (it is not fatal).
+* CSV reports keep the data-quality sentences, notes and distribution truth
+  (`truncated`, `other_present`) as rows; they are not markdown-only.
+* `gptload_usage_report` validates `display_timezone` as an IANA name and labels it as
+  informational: every timestamp stays UTC. If artifact persistence fails, the rendered
+  `report_text` and structured `report` are still returned with `artifact_error` and a
+  warning; a successful read is not destroyed by a storage failure.
+* `gptload_route_matrix` reports `requested_rows`, `completed_rows`, `failed_rows` and
+  `complete`; failed rows are counted, not silently dropped.
+* `gptload_request_diagnose` renders an observed `routable` boolean as `true`/`false`,
+  states when `route/inspect` was skipped for a missing `client_model`, and marks
+  `route_protocol_assumed` plus a warning when the log record names no protocol.
+* `gptload_credential_get` preserves the raw detail payload and adds `window_kind`/
+  `period_label` plus a warning that `estimated_reference_cost_nano_usd` is consumed
+  quota, not money charged. `gptload_credential_quota_history` also accepts
+  string-encoded `window_seconds`/`used_basis_points`, deriving the same fields with an
+  explicit drift warning.
+* `gptload_model_profile_get` requires `client_model` and sends exactly one `model`
+  query. rc.67/rc.68 reject `GET /models/profile` without it.
+* `gptload_access_keys_list` no longer advertises `sort=rpm_peak_desc`: the classic
+  `/access-keys` route rejects it (only `/modern/access-keys` accepts it).
+
 ## Honest gaps (no tool, no claim)
 
 | Gap | Why |

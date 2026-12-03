@@ -22,9 +22,12 @@ type ArtifactsListIn struct {
 }
 
 type ArtifactsOut struct {
-	Items []artifacts.Meta `json:"items"`
-	Root  string           `json:"artifact_root"`
-	Note  string           `json:"note"`
+	Items     []artifacts.Meta `json:"items"`
+	Root      string           `json:"artifact_root"`
+	Note      string           `json:"note"`
+	Matched   int              `json:"matched"`
+	Truncated bool             `json:"truncated"`
+	Omitted   int              `json:"omitted"`
 }
 
 func (a *API) artifactsList(ctx context.Context, in ArtifactsListIn) (ArtifactsOut, error) {
@@ -49,12 +52,18 @@ func (a *API) artifactsList(ctx context.Context, in ArtifactsListIn) (ArtifactsO
 			continue
 		}
 		filtered = append(filtered, item)
-		if len(filtered) >= limit {
-			break
-		}
 	}
-	return ArtifactsOut{Items: filtered, Root: a.Artifacts.Root(),
-		Note: "metadata only; payloads are readable solely through the local CLI (gpt-load-mcp artifact get <id>)"}, nil
+	matched := len(filtered)
+	truncated := matched > limit
+	if truncated {
+		filtered = filtered[:limit]
+	}
+	note := "metadata only; payloads are readable solely through the local CLI (gpt-load-mcp artifact get <id>)"
+	if in.Limit > 500 {
+		note += "; limit was capped at 500"
+	}
+	return ArtifactsOut{Items: filtered, Root: a.Artifacts.Root(), Note: note,
+		Matched: matched, Truncated: truncated, Omitted: matched - len(filtered)}, nil
 }
 
 type ArtifactIDIn struct {

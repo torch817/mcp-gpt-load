@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+* Read-contract repair across the collection, analytics, diagnosis and credential read
+  carriers. Every page now states its coverage: logs derive completeness from
+  `pagination` and mark cursor mode partial/truncated without a zeroed pagination object;
+  access keys and proxies use the shared completeness helper (proxies derive
+  `total_pages`); model prices and models lift pagination and name the upstream defaults
+  `usage=in_use` and `group_status=enabled`; home views and the >256 KiB resource wrapper
+  state their scope in valid JSON; local audit/artifact caps report `truncated`/`omitted`.
+  `gptload_model_profile_get` now sends the required single `model` query; the classic
+  access-key route no longer advertises `rpm_peak_desc`.
+* Usage truth repair: an unparsable cost no longer panics `usage_compare`; an absent cost
+  or summary is unknown/missing instead of zero; usage responses echo the applied filters
+  and the requested interval separately from the upstream echo; comparison notes name
+  their window and overlapping windows are labelled, not rejected; CSV keeps
+  data-quality, notes and distribution truth; artifact-write failure preserves
+  `report_text` with `artifact_error`; `display_timezone` is validated and labelled
+  informational; undocumented usage members surface as `drift`.
+* Credential readability: `gptload_credential_get` preserves the raw payload and adds
+  window kind/percent semantics plus a reference-cost warning; quota history accepts
+  string-encoded numbers with an explicit drift note.
+
 * Subscription quota: fix the truncated-total bug. `gptload_subscription_accounts` was
   documented as a subscription summary but returns the GPT Load home widget, which
   upstream caps at four accounts with at least one success in the last 24 hours; on the

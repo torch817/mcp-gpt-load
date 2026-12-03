@@ -267,6 +267,13 @@ func (j *Journal) appendEntryLocked(e Entry) error {
 // Entries returns journal entries, oldest first, optionally filtered by plan.
 // A malformed record is an error, not a skipped line.
 func (j *Journal) Entries(planID string, limit int) ([]Entry, error) {
+	entries, _, err := j.entriesFilter(planID, "", limit)
+	return entries, err
+}
+
+// EntriesWithTotal returns the newest limit matching entries and the total
+// number that matched, so a caller can say that older records were omitted.
+func (j *Journal) EntriesWithTotal(planID string, limit int) ([]Entry, int, error) {
 	return j.entriesFilter(planID, "", limit)
 }
 
@@ -275,15 +282,16 @@ func (j *Journal) EntriesByMutation(mutationID string, limit int) ([]Entry, erro
 	if mutationID == "" {
 		return nil, errors.New("mutation id is required")
 	}
-	return j.entriesFilter("", mutationID, limit)
+	entries, _, err := j.entriesFilter("", mutationID, limit)
+	return entries, err
 }
 
-func (j *Journal) entriesFilter(planID, mutationID string, limit int) ([]Entry, error) {
+func (j *Journal) entriesFilter(planID, mutationID string, limit int) ([]Entry, int, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	all, err := j.readEntriesLocked()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var out []Entry
 	for _, e := range all {
@@ -295,10 +303,11 @@ func (j *Journal) entriesFilter(planID, mutationID string, limit int) ([]Entry, 
 		}
 		out = append(out, e)
 	}
+	total := len(out)
 	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]
 	}
-	return out, nil
+	return out, total, nil
 }
 
 func (j *Journal) readEntriesLocked() ([]Entry, error) {

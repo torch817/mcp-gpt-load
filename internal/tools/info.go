@@ -436,8 +436,11 @@ type AuditLogIn struct {
 }
 
 type AuditLogOut struct {
-	Entries []journalEntryView `json:"entries"`
-	Note    string             `json:"note"`
+	Entries   []journalEntryView `json:"entries"`
+	Note      string             `json:"note"`
+	Available int                `json:"available"`
+	Truncated bool               `json:"truncated"`
+	Omitted   int                `json:"omitted"`
 }
 
 type journalEntryView struct {
@@ -480,11 +483,15 @@ func (a *API) auditLog(ctx context.Context, in AuditLogIn) (AuditLogOut, error) 
 	if limit > 500 {
 		limit = 500
 	}
-	entries, err := a.Journal.Entries(in.PlanID, limit)
+	entries, available, err := a.Journal.EntriesWithTotal(in.PlanID, limit)
 	if err != nil {
 		return AuditLogOut{}, toolErr("JOURNAL_READ_FAILED", "%s", err.Error())
 	}
-	out := AuditLogOut{Note: "this is the MCP journal of its own mutation attempts, not the GPT Load audit log"}
+	out := AuditLogOut{Note: "this is the MCP journal of its own mutation attempts, not the GPT Load audit log",
+		Available: available, Omitted: available - len(entries), Truncated: available > len(entries)}
+	if in.Limit > 500 {
+		out.Note += "; limit was capped at 500"
+	}
 	for _, e := range entries {
 		out.Entries = append(out.Entries, journalEntryViewFrom(e))
 	}
@@ -529,6 +536,8 @@ func (a *API) homeDashboard(ctx context.Context, in InstanceIn) (Envelope, error
 	if err != nil {
 		return Envelope{}, err
 	}
+	env.Completeness = &Completeness{Scope: "home", Partial: true,
+		DataQuality: []string{"access_keys lists active keys only (upstream filters status=active); use gptload_access_keys_list for the full paginated inventory"}}
 	return *env, nil
 }
 
@@ -537,6 +546,11 @@ func (a *API) homeStatistics(ctx context.Context, in InstanceIn) (Envelope, erro
 	if err != nil {
 		return Envelope{}, err
 	}
+	env.Completeness = &Completeness{Scope: "home_statistics", Partial: true,
+		DataQuality: []string{
+			"rankings are the upstream top-5 with no total or Other bucket; they are not a complete leaderboard",
+			"range is the upstream default 24h; use gptload_usage_summary with an explicit window for exact totals",
+		}}
 	return *env, nil
 }
 
