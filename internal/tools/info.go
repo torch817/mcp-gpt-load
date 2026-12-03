@@ -215,12 +215,16 @@ func (a *API) connectionCheck(ctx context.Context, in InstanceIn) (ConnectionChe
 		if h, err := a.read(ctx, inst.ID, "control.health", nil, nil); err == nil {
 			var health struct {
 				Version    string `json:"version"`
-				RequestLog struct {
+				RequestLog *struct {
 					DroppedTotal      uint64 `json:"dropped_total"`
 					WriteFailureTotal uint64 `json:"write_failure_total"`
 				} `json:"request_log"`
 			}
-			if json.Unmarshal(h.RawData(), &health) == nil {
+			if json.Unmarshal(h.RawData(), &health) != nil || health.RequestLog == nil {
+				// A success envelope without the documented counters does not
+				// prove zero loss; say the state is unknown instead of "ok".
+				rep.ControlHealth = "unknown"
+			} else {
 				rep.ControlHealth = "ok"
 				if health.RequestLog.DroppedTotal > 0 || health.RequestLog.WriteFailureTotal > 0 {
 					rep.ControlHealth = "degraded"
@@ -352,13 +356,14 @@ func (a *API) doctor(ctx context.Context, in InstanceIn) (DoctorOut, error) {
 			report(prefix+"control_health", "fail", AsToolError(err).Code)
 		} else {
 			var h struct {
-				RequestLog struct {
+				RequestLog *struct {
 					DroppedTotal      uint64 `json:"dropped_total"`
 					WriteFailureTotal uint64 `json:"write_failure_total"`
 				} `json:"request_log"`
 			}
-			_ = json.Unmarshal(env.RawData(), &h)
-			if h.RequestLog.DroppedTotal > 0 || h.RequestLog.WriteFailureTotal > 0 {
+			if json.Unmarshal(env.RawData(), &h) != nil || h.RequestLog == nil {
+				report(prefix+"telemetry", "warn", "control health carried no request_log counters; telemetry loss is unknown, not zero")
+			} else if h.RequestLog.DroppedTotal > 0 || h.RequestLog.WriteFailureTotal > 0 {
 				report(prefix+"telemetry", "warn", "request log dropped or failed writes are non-zero; analytics totals are lower bounds")
 			} else {
 				report(prefix+"telemetry", "ok", "no dropped/failed request-log writes reported")
@@ -510,24 +515,43 @@ func (a *API) collectionHealth(ctx context.Context, in CollectionHealthIn) (Enve
 		return Envelope{}, err
 	}
 	out := map[string]any{"control_health": env.RawData()}
-	if in.FromMS > 0 && in.ToMS > in.FromMS {
+	quality := []string{"dropped/write-failure counters are cumulative for the process lifetime; non-zero means analytics undercount"}
+	applied := false
+	if in.FromMS > 0 || in.ToMS > 0 {
+		out["requested_window"] = map[string]any{"from_ms": in.FromMS, "to_ms": in.ToMS}
+	}
+	switch {
+	case in.FromMS <= 0 && in.ToMS <= 0:
+		quality = append(quality, "no usage window was requested; only control-process counters were read")
+	case in.FromMS <= 0 || in.ToMS <= 0:
+		quality = append(quality, "from_ms and to_ms must be supplied together; no usage window was read, so collection health is not scoped to the requested interval")
+	case in.ToMS <= in.FromMS:
+		quality = append(quality, "to_ms must be greater than from_ms; no usage window was read")
+	default:
+		applied = true
 		usageEnv, uerr := a.read(ctx, in.InstanceID, "control.usage", nil, toValues(map[string]string{
 			"from_ms": itoa64(in.FromMS), "to_ms": itoa64(in.ToMS),
 		}))
 		if uerr != nil {
 			out["usage_error"] = AsToolError(uerr).Code
+			quality = append(quality, "the usage collection-health read failed, so telemetry loss for this window is unknown, not zero")
 		} else {
 			var u struct {
 				CollectionHealth json.RawMessage `json:"collection_health"`
 			}
 			_ = json.Unmarshal(usageEnv.RawData(), &u)
-			out["usage_collection_health"] = u.CollectionHealth
+			if len(u.CollectionHealth) == 0 || string(u.CollectionHealth) == "null" {
+				out["usage_collection_health_missing"] = true
+				quality = append(quality, "the upstream usage response omitted collection_health; dropped-record and failed-write counts for this window are missing, so analytics undercount cannot be assessed")
+			} else {
+				out["usage_collection_health"] = u.CollectionHealth
+			}
 		}
 	}
+	out["window_applied"] = applied
 	env.SetData(mustJSON(out))
 	env.Provenance = "native_api+composed"
-	env.Completeness = &Completeness{Scope: "telemetry", Partial: true,
-		DataQuality: []string{"dropped/write-failure counters are cumulative for the process lifetime; non-zero means analytics undercount"}}
+	env.Completeness = &Completeness{Scope: "telemetry", Partial: true, DataQuality: quality}
 	return *env, nil
 }
 

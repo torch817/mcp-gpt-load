@@ -1185,7 +1185,7 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 				rec.Verdict = "unknown"
 				rec.Detail = "the readback failed with " + AsToolError(cerr).Code + "; absence is not proven"
 			}
-		case "group_settings_update", "group_channel_update", "group_models_update":
+		case "group_settings_update", "group_channel_update":
 			env, gerr := a.groupSettingsGet(ctx, GroupIn{InstanceID: plan.Instance, GroupID: in.GroupID})
 			if gerr != nil {
 				rec.Observed = "unreadable"
@@ -1202,6 +1202,34 @@ func (a *API) operationReconcile(ctx context.Context, in ReconcileIn) (Reconcile
 					rec.Detail = "the step did not record success; current settings were read but cannot prove the intended write landed"
 				}
 				_ = current
+			}
+		case "group_models_update":
+			// A settings read cannot observe the models document. Read the
+			// carrier the step actually wrote; otherwise "verified" would
+			// claim a readback that never happened.
+			env, gerr := a.read(ctx, plan.Instance, "control.groups.models.get",
+				map[string]string{"group_id": itoa64(int64(in.GroupID))}, nil)
+			if gerr != nil {
+				rec.Observed = "models_unreadable"
+				rec.Verdict = "unknown"
+				rec.Detail = "the models readback failed with " + AsToolError(gerr).Code + "; the write is not verified"
+			} else {
+				var doc struct {
+					Items *[]json.RawMessage `json:"items"`
+				}
+				if json.Unmarshal(env.RawData(), &doc) != nil || doc.Items == nil {
+					rec.Observed = "models_unreadable"
+					rec.Verdict = "unknown"
+					rec.Detail = "the models document has no items member; the write is not verified"
+				} else if lastStatus[step.Index].Status == journal.StatusApplied {
+					rec.Observed = "models_read"
+					rec.Verdict = "verified"
+					rec.Detail = "the models document is readable after a successful journal entry; this is not a field-level comparison"
+				} else {
+					rec.Observed = "models_read"
+					rec.Verdict = "unknown"
+					rec.Detail = "the step did not record success; the models document was read but cannot prove the intended write landed"
+				}
 			}
 		case "access_key_update", "access_key_cost_limits_reset":
 			found, lerr := a.accessKeyPresent(ctx, plan.Instance, in.AccessKeyID)

@@ -79,6 +79,11 @@ func (a *API) modelPriceGet(ctx context.Context, in PriceIDIn) (Envelope, error)
 	if err != nil {
 		return Envelope{}, err
 	}
+	env.Completeness = &Completeness{Scope: "model_price", Partial: false,
+		DataQuality: []string{
+			"prices.input/output/cache_read/cache_write are decimal USD per token strings (not per million tokens, not floats); context_tiers nest the same price slots",
+			"reference_count/reference_group_count are current reference counts, not request volume",
+		}}
 	return *env, nil
 }
 

@@ -157,6 +157,42 @@ func TestInstalledBinaryReadContract(t *testing.T) {
 		}
 	})
 
+	t.Run("log_get labels a withheld body", func(t *testing.T) {
+		res := s.callTool("gptload_log_get", map[string]any{"request_id": "req-1"})
+		if res.IsError {
+			t.Fatalf("log_get failed: %s", res.Content[0].Text)
+		}
+		var env struct {
+			Completeness struct {
+				DataQuality []string `json:"data_quality"`
+			} `json:"completeness"`
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(res.StructuredContent, &env); err != nil {
+			t.Fatal(err)
+		}
+		if _, leaked := env.Data["request_body"]; leaked {
+			t.Fatal("request_body leaked without include_request_body")
+		}
+		if !strings.Contains(strings.Join(env.Completeness.DataQuality, " "), "withheld") {
+			t.Fatalf("withheld body is not labelled: %v", env.Completeness.DataQuality)
+		}
+	})
+
+	t.Run("collection health marks a missing usage member", func(t *testing.T) {
+		fake.RawOnce["GET /usage"] = rawEnvelope(t, map[string]any{
+			"granularity": "hour", "bucket_width_ms": 3600000, "observed_at_ms": 1,
+			"summary": map[string]any{"request_count": 1},
+		})
+		res := s.callTool("gptload_collection_health", map[string]any{"from_ms": 1000, "to_ms": 2000})
+		if res.IsError {
+			t.Fatalf("collection_health failed: %s", res.Content[0].Text)
+		}
+		if !strings.Contains(string(res.StructuredContent), `"usage_collection_health_missing":true`) {
+			t.Fatalf("missing collection_health member is not marked: %s", res.StructuredContent)
+		}
+	})
+
 	t.Run("usage summary echoes filters and requested interval", func(t *testing.T) {
 		fake.RawOnce["GET /usage"] = rawEnvelope(t, map[string]any{
 			"granularity": "hour", "bucket_width_ms": 3600000, "observed_at_ms": 1,

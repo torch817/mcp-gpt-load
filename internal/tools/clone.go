@@ -34,7 +34,13 @@ type ConfigSnapshot struct {
 	AccessKeys    json.RawMessage            `json:"access_keys,omitempty"`
 	Settings      json.RawMessage            `json:"settings,omitempty"`
 	Truncated     bool                       `json:"truncated"`
-	Warnings      []string                   `json:"warnings,omitempty"`
+	// SectionErrors names a bounded section whose read failed; its absence
+	// from this snapshot is not evidence that it was empty upstream.
+	SectionErrors map[string]string `json:"section_errors,omitempty"`
+	// SectionTruncated names a section whose page cap or non-paginated shape
+	// stopped collection before completeness was proven.
+	SectionTruncated []string `json:"section_truncated,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
 }
 
 type ConfigExportIn struct {
@@ -48,7 +54,11 @@ type ConfigExportOut struct {
 	Artifact   *artifacts.Meta `json:"artifact,omitempty"`
 	Counts     map[string]int  `json:"counts"`
 	Truncated  bool            `json:"truncated"`
-	Warnings   []string        `json:"warnings"`
+	// SectionErrors and SectionTruncated explain a missing or short section;
+	// a count that is absent from Counts is not a proven zero.
+	SectionErrors    map[string]string `json:"section_errors,omitempty"`
+	SectionTruncated []string          `json:"section_truncated,omitempty"`
+	Warnings         []string          `json:"warnings,omitempty"`
 }
 
 func (a *API) collectGroups(ctx context.Context, instanceID string, max int) ([]json.RawMessage, bool, []string, error) {
@@ -98,15 +108,19 @@ func (a *API) collectGroups(ctx context.Context, instanceID string, max int) ([]
 	return items, truncated, warnings, nil
 }
 
-func (a *API) collectList(ctx context.Context, instanceID, opID string, maxPages int) (json.RawMessage, error) {
+// collectList reads up to maxPages of a paginated list. The bool is true when
+// the page cap or a non-paginated shape stopped the read before completeness
+// was proven; a caller must not present the result as the whole collection.
+func (a *API) collectList(ctx context.Context, instanceID, opID string, maxPages int) (json.RawMessage, bool, error) {
 	var all []json.RawMessage
+	truncated := false
 	ctx, cancel := a.durationContext(ctx)
 	defer cancel()
 	for page := 1; page <= maxPages; page++ {
 		q := toValues(map[string]string{"page": itoa(page), "page_size": "100"})
 		env, err := a.read(ctx, instanceID, opID, nil, q)
 		if err != nil {
-			return nil, err
+			return nil, truncated, err
 		}
 		var coll struct {
 			Items      []json.RawMessage `json:"items"`
@@ -114,17 +128,29 @@ func (a *API) collectList(ctx context.Context, instanceID, opID string, maxPages
 			Total      int64             `json:"total"`
 		}
 		if err := json.Unmarshal(env.RawData(), &coll); err != nil {
-			return env.RawData(), nil
+			return env.RawData(), truncated, nil
 		}
 		all = append(all, coll.Items...)
-		if coll.Pagination.TotalPages > 0 && int64(page) >= coll.Pagination.TotalPages {
-			break
+		if coll.Pagination.TotalPages > 0 {
+			if int64(page) >= coll.Pagination.TotalPages {
+				return mustJSON(all), truncated, nil
+			}
+			continue
 		}
-		if len(coll.Items) == 0 {
-			break
+		// rc.67 always page-counts these lists. Without that member, stop as
+		// soon as completeness is not proven rather than re-reading a page
+		// and silently duplicating rows.
+		if len(coll.Items) > 100 || coll.Total > int64(len(all)) {
+			return mustJSON(all), true, nil
+		}
+		if len(coll.Items) < 100 {
+			return mustJSON(all), truncated, nil
+		}
+		if page == maxPages {
+			truncated = true
 		}
 	}
-	return mustJSON(all), nil
+	return mustJSON(all), truncated, nil
 }
 
 func (a *API) collectSnapshot(ctx context.Context, in ConfigExportIn) (*ConfigSnapshot, error) {
@@ -151,9 +177,39 @@ func (a *API) collectSnapshot(ctx context.Context, in ConfigExportIn) (*ConfigSn
 	snap.Groups = groups
 	snap.Truncated = truncated
 	snap.Warnings = append(snap.Warnings, warnings...)
+	noteSection := func(section string, truncated bool) {
+		if truncated {
+			snap.Truncated = true
+			snap.SectionTruncated = append(snap.SectionTruncated, section)
+			snap.Warnings = append(snap.Warnings, section+
+				" stopped before completeness was proven (page cap or no pagination member); later items may be missing, so this section is not the whole collection")
+		}
+	}
+	readList := func(section, opID string, maxPages int, assign func(json.RawMessage)) {
+		raw, trunc, err := a.collectList(ctx, in.InstanceID, opID, maxPages)
+		if err != nil {
+			if snap.SectionErrors == nil {
+				snap.SectionErrors = map[string]string{}
+			}
+			snap.SectionErrors[section] = AsToolError(err).Code
+			snap.Warnings = append(snap.Warnings, section+
+				" was not read ("+AsToolError(err).Code+"); its absence from this snapshot is not evidence that it is empty")
+			return
+		}
+		noteSection(section, trunc)
+		assign(raw)
+	}
 	if in.IncludeGroupDetails {
 		snap.GroupSettings = map[string]json.RawMessage{}
 		snap.GroupModels = map[string]json.RawMessage{}
+		noteGroupError := func(section, code string) {
+			if snap.SectionErrors == nil {
+				snap.SectionErrors = map[string]string{}
+			}
+			snap.SectionErrors[section] = code
+			snap.Warnings = append(snap.Warnings, section+
+				" was not read ("+code+"); its absence from this snapshot is not evidence that it is empty")
+		}
 		for _, raw := range groups {
 			var g struct {
 				ID uint64 `json:"id"`
@@ -162,30 +218,49 @@ func (a *API) collectSnapshot(ctx context.Context, in ConfigExportIn) (*ConfigSn
 				continue
 			}
 			key := itoa64(int64(g.ID))
-			if env, err := a.read(ctx, in.InstanceID, "control.groups.settings.get", map[string]string{"group_id": key}, nil); err == nil {
+			settingsKey := "group:" + key + "/settings"
+			if env, err := a.read(ctx, in.InstanceID, "control.groups.settings.get", map[string]string{"group_id": key}, nil); err != nil {
+				noteGroupError(settingsKey, AsToolError(err).Code)
+			} else if problem := groupSettingsProblem(env.RawData()); problem != "" {
+				noteGroupError(settingsKey, "RESPONSE_SHAPE")
+			} else {
 				snap.GroupSettings[key] = env.RawData()
 			}
-			if env, err := a.read(ctx, in.InstanceID, "control.groups.models.get", map[string]string{"group_id": key}, nil); err == nil {
-				snap.GroupModels[key] = env.RawData()
+			modelsKey := "group:" + key + "/models"
+			if env, err := a.read(ctx, in.InstanceID, "control.groups.models.get", map[string]string{"group_id": key}, nil); err != nil {
+				noteGroupError(modelsKey, AsToolError(err).Code)
+			} else {
+				var doc struct {
+					Items *[]json.RawMessage `json:"items"`
+				}
+				if json.Unmarshal(env.RawData(), &doc) != nil || doc.Items == nil {
+					noteGroupError(modelsKey, "RESPONSE_SHAPE")
+				} else {
+					snap.GroupModels[key] = env.RawData()
+				}
 			}
 		}
 	}
-	if raw, err := a.collectList(ctx, in.InstanceID, "control.models.list", 5); err == nil {
-		snap.Models = raw
-	}
-	if env, err := a.read(ctx, in.InstanceID, "control.models.client-catalog.get", nil, nil); err == nil {
+	readList("project_models", "control.models.list", 5, func(raw json.RawMessage) { snap.Models = raw })
+	if env, err := a.read(ctx, in.InstanceID, "control.models.client-catalog.get", nil, nil); err != nil {
+		if snap.SectionErrors == nil {
+			snap.SectionErrors = map[string]string{}
+		}
+		snap.SectionErrors["client_catalog"] = AsToolError(err).Code
+		snap.Warnings = append(snap.Warnings, "client_catalog was not read ("+AsToolError(err).Code+"); its absence from this snapshot is not evidence that it is empty")
+	} else {
 		snap.ClientCatalog = env.RawData()
 	}
-	if raw, err := a.collectList(ctx, in.InstanceID, "control.model-prices.list", 5); err == nil {
-		snap.Prices = raw
-	}
-	if raw, err := a.collectList(ctx, in.InstanceID, "control.proxies.list", 3); err == nil {
-		snap.Proxies = raw
-	}
-	if raw, err := a.collectList(ctx, in.InstanceID, "control.access-keys.list", 3); err == nil {
-		snap.AccessKeys = raw
-	}
-	if env, err := a.read(ctx, in.InstanceID, "control.settings.get", nil, nil); err == nil {
+	readList("model_prices", "control.model-prices.list", 5, func(raw json.RawMessage) { snap.Prices = raw })
+	readList("proxies", "control.proxies.list", 3, func(raw json.RawMessage) { snap.Proxies = raw })
+	readList("access_keys", "control.access-keys.list", 3, func(raw json.RawMessage) { snap.AccessKeys = raw })
+	if env, err := a.read(ctx, in.InstanceID, "control.settings.get", nil, nil); err != nil {
+		if snap.SectionErrors == nil {
+			snap.SectionErrors = map[string]string{}
+		}
+		snap.SectionErrors["settings"] = AsToolError(err).Code
+		snap.Warnings = append(snap.Warnings, "settings was not read ("+AsToolError(err).Code+"); its absence from this snapshot is not evidence that it is empty")
+	} else {
 		snap.Settings = env.RawData()
 	}
 	return snap, nil
@@ -197,7 +272,8 @@ func (a *API) configExport(ctx context.Context, in ConfigExportIn) (ConfigExport
 	if err != nil {
 		return ConfigExportOut{}, err
 	}
-	out := ConfigExportOut{InstanceID: snap.Instance, Truncated: snap.Truncated, Warnings: snap.Warnings}
+	out := ConfigExportOut{InstanceID: snap.Instance, Truncated: snap.Truncated, Warnings: snap.Warnings,
+		SectionErrors: snap.SectionErrors, SectionTruncated: snap.SectionTruncated}
 	out.Counts = snapshotCounts(snap)
 	out.Warnings = append(out.Warnings,
 		"configuration export is not a database backup: history, runtime counters, per-credential secrets and OAuth tokens are not included")
@@ -308,6 +384,11 @@ func (a *API) configDiff(ctx context.Context, in SnapshotQueryIn) (ConfigDiffOut
 	out.Diff = append(out.Diff, diffRecords("access_keys", left.AccessKeys, right.AccessKeys, "id"))
 	out.Diff = append(out.Diff, diffGroupDetails("group_settings", left.GroupSettings, right.GroupSettings))
 	out.Diff = append(out.Diff, diffGroupDetails("group_models", left.GroupModels, right.GroupModels))
+	for i := range out.Diff {
+		if note := sectionDiffCaveat(out.Diff[i].Section, left, right); note != "" {
+			out.Diff[i].Note = note
+		}
+	}
 	if len(left.Warnings) > 0 || len(right.Warnings) > 0 {
 		out.Warnings = append(out.Warnings, "one or both snapshots reported collection warnings; missing sections are not proven absent")
 	}
@@ -419,6 +500,33 @@ func diffGroupDetails(section string, left, right map[string]json.RawMessage) Se
 	return out
 }
 
+func sectionDiffCaveat(section string, snapshots ...*ConfigSnapshot) string {
+	key := section
+	for _, s := range snapshots {
+		for _, t := range s.SectionTruncated {
+			if t == key {
+				return "one or both snapshots stopped this section before completeness was proven; added/removed keys are not proven absent"
+			}
+		}
+		if _, ok := s.SectionErrors[key]; ok {
+			return "one or both snapshots could not read this section; a missing key is not proof that it was absent upstream"
+		}
+		if section == "group_settings" || section == "group_models" {
+			suffix := "/settings"
+			if section == "group_models" {
+				suffix = "/models"
+			}
+			for k := range s.SectionErrors {
+				if strings.HasPrefix(k, "group:") && strings.HasSuffix(k, suffix) {
+					return "at least one group's " + strings.TrimPrefix(suffix, "/") +
+						" document could not be read; a missing key is not proof that it was absent upstream"
+				}
+			}
+		}
+	}
+	return ""
+}
+
 type ConfigImportPreviewIn struct {
 	InstanceID string `json:"instance_id,omitempty" jsonschema:"target instance"`
 	ArtifactID string `json:"artifact_id" jsonschema:"snapshot artifact to compare against the live instance"`
@@ -475,6 +583,9 @@ func (a *API) groupClonePreview(ctx context.Context, in ClonePreviewIn) (ClonePr
 	if err != nil {
 		return ClonePreviewOut{}, err
 	}
+	if problem := groupSettingsProblem(settingsEnv.RawData()); problem != "" {
+		return ClonePreviewOut{}, toolErr("RESPONSE_SHAPE", "the group settings read returned no usable document: %s", problem)
+	}
 	var settings struct {
 		ChannelID          string          `json:"channel_id"`
 		ConnectionType     string          `json:"connection_type"`
@@ -493,10 +604,13 @@ func (a *API) groupClonePreview(ctx context.Context, in ClonePreviewIn) (ClonePr
 		return ClonePreviewOut{}, err
 	}
 	var models struct {
-		Items []json.RawMessage `json:"items"`
+		Items *[]json.RawMessage `json:"items"`
 	}
-	_ = json.Unmarshal(modelsEnv.RawData(), &models)
-	modelDoc := mustJSON(models.Items)
+	if err := json.Unmarshal(modelsEnv.RawData(), &models); err != nil || models.Items == nil {
+		return ClonePreviewOut{}, toolErr("RESPONSE_SHAPE",
+			"the group models read returned no items member; an empty plan model list would hide an unread document")
+	}
+	modelDoc := mustJSON(*models.Items)
 
 	step := ChangeStep{
 		Op: "group_create", ConfirmName: in.NewName, ChannelID: settings.ChannelID,
@@ -565,22 +679,41 @@ func (a *API) migrationPreview(ctx context.Context, in MigrationPreviewIn) (Migr
 	if src.ID == dst.ID {
 		return MigrationPreviewOut{}, toolErr("INVALID_PARAMETER", "source and target instances must differ")
 	}
-	srcVersion, _, _ := a.Instances.Version(ctx, src)
-	dstVersion, _, _ := a.Instances.Version(ctx, dst)
+	srcVersion, srcStatus, srcVerErr := a.Instances.Version(ctx, src)
+	dstVersion, dstStatus, dstVerErr := a.Instances.Version(ctx, dst)
 	out := MigrationPreviewOut{Source: src.ID, Target: dst.ID}
-	out.Compatible = compat.ClassifyVersion(srcVersion) == compat.ClassifyVersion(dstVersion)
-	if !out.Compatible {
+	// "Compatible" is a claim about two verified releases. Two unverified
+	// builds are not evidence of compatibility, even when their labels match.
+	out.Compatible = srcStatus == compat.VersionSupported && dstStatus == compat.VersionSupported
+	switch {
+	case srcStatus == compat.VersionSupported && dstStatus == compat.VersionSupported:
+		// both are in the verified release set
+	case srcStatus != compat.VersionSupported && dstStatus != compat.VersionSupported:
 		out.Warnings = append(out.Warnings,
-			"versions differ ("+srcVersion+" -> "+dstVersion+"): schemas, channel ids and price shapes may not transfer")
+			"version compatibility is not established: neither source ("+versionLabel(srcVersion, srcStatus, srcVerErr)+
+				") nor target ("+versionLabel(dstVersion, dstStatus, dstVerErr)+") is a verified release")
+	case srcStatus != compat.VersionSupported:
+		out.Warnings = append(out.Warnings,
+			"version compatibility is not established: source "+versionLabel(srcVersion, srcStatus, srcVerErr)+
+				" is not a verified release")
+	default:
+		out.Warnings = append(out.Warnings,
+			"version compatibility is not established: target "+versionLabel(dstVersion, dstStatus, dstVerErr)+
+				" is not a verified release")
 	}
 	srcGroups, _, warns, err := a.collectGroups(ctx, src.ID, 100)
 	if err != nil {
 		return MigrationPreviewOut{}, err
 	}
 	out.Warnings = append(out.Warnings, warns...)
-	dstGroups, _, _, err := a.collectGroups(ctx, dst.ID, 100)
+	dstGroups, dstTruncated, dstWarns, err := a.collectGroups(ctx, dst.ID, 100)
 	if err != nil {
 		return MigrationPreviewOut{}, err
+	}
+	out.Warnings = append(out.Warnings, dstWarns...)
+	if dstTruncated {
+		out.Warnings = append(out.Warnings,
+			"the target group inventory was truncated; name collisions beyond the read page are not detected, so a create step may target an existing name")
 	}
 	existing := map[string]bool{}
 	for _, raw := range dstGroups {
@@ -612,6 +745,12 @@ func (a *API) migrationPreview(ctx context.Context, in MigrationPreviewIn) (Migr
 			out.Items = append(out.Items, item)
 			continue
 		}
+		if problem := groupSettingsProblem(settingsEnv.RawData()); problem != "" {
+			item.Action = "skip"
+			item.Reason = "settings unusable: " + problem
+			out.Items = append(out.Items, item)
+			continue
+		}
 		var settings struct {
 			ChannelID       string          `json:"channel_id"`
 			ConnectionType  string          `json:"connection_type"`
@@ -619,16 +758,29 @@ func (a *API) migrationPreview(ctx context.Context, in MigrationPreviewIn) (Migr
 			Priority        int32           `json:"priority"`
 			PriceMultiplier string          `json:"price_multiplier"`
 		}
-		_ = json.Unmarshal(settingsEnv.RawData(), &settings)
-		modelsEnv, merr := a.read(ctx, src.ID, "control.groups.models.get", map[string]string{"group_id": itoa64(int64(g.ID))}, nil)
-		var modelsDoc json.RawMessage
-		if merr == nil {
-			var m struct {
-				Items []json.RawMessage `json:"items"`
-			}
-			_ = json.Unmarshal(modelsEnv.RawData(), &m)
-			modelsDoc = mustJSON(m.Items)
+		if err := json.Unmarshal(settingsEnv.RawData(), &settings); err != nil {
+			item.Action = "skip"
+			item.Reason = "settings malformed: " + err.Error()
+			out.Items = append(out.Items, item)
+			continue
 		}
+		modelsEnv, merr := a.read(ctx, src.ID, "control.groups.models.get", map[string]string{"group_id": itoa64(int64(g.ID))}, nil)
+		if merr != nil {
+			item.Action = "skip"
+			item.Reason = "models unreadable: " + AsToolError(merr).Code
+			out.Items = append(out.Items, item)
+			continue
+		}
+		var m struct {
+			Items *[]json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal(modelsEnv.RawData(), &m); err != nil || m.Items == nil {
+			item.Action = "skip"
+			item.Reason = "models document has no items member"
+			out.Items = append(out.Items, item)
+			continue
+		}
+		modelsDoc := mustJSON(*m.Items)
 		item.Action = "create"
 		item.Reason = "group configuration (no credentials) is recreated on the target"
 		out.Items = append(out.Items, item)
@@ -655,6 +807,18 @@ func (a *API) migrationPreview(ctx context.Context, in MigrationPreviewIn) (Migr
 		"target credentials must exist before the migrated groups can serve traffic",
 		"IDs are not portable: the plan creates new groups with new ids on the target")
 	return out, nil
+}
+
+func versionLabel(version string, status compat.VersionStatus, errText string) string {
+	label := version
+	if strings.TrimSpace(label) == "" {
+		label = "version unavailable"
+	}
+	label += " (" + string(status) + ")"
+	if errText != "" {
+		label += ": " + errText
+	}
+	return label
 }
 
 type MigrationApplyIn struct {

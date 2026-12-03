@@ -69,7 +69,7 @@ git clone https://github.com/torch817/mcp-gpt-load.git
 cd mcp-gpt-load
 go build -trimpath -o dist/gpt-load-mcp ./cmd/gpt-load-mcp
 dist/gpt-load-mcp version
-# gpt-load-mcp 0.1.1 (verified GPT Load release 2.0.0-rc.67)
+# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67)
 ```
 
 Write a minimal config. `policy.role` defaults to `observer`, so the first run cannot

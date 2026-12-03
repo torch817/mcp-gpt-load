@@ -267,6 +267,31 @@ field never means "complete":
   completeness marks it partial instead of reading a zero value as "one page".
 * `gptload_audit_log` and `gptload_artifacts_list` report `available`/`matched`,
   `truncated` and `omitted` when their local newest-N cap drops records.
+* `gptload_log_get` labels a withheld request body: without
+  `include_request_body` (secret-operator role) the body is absent by policy, which does
+  not prove the upstream log has none.
+* `gptload_collection_health` echoes the requested window as `requested_window` and
+  reports `window_applied`; a half-supplied window is not read and says so. An upstream
+  usage response without `collection_health` sets `usage_collection_health_missing`
+  instead of returning a silent `null`, because telemetry loss is then unknown.
+* `gptload_config_export`/`gptload_config_diff` state bounded or failed sections:
+  `section_errors`, `section_truncated` and `truncated` name a section whose page cap
+  stopped collection or whose read failed, and a diff over such a section carries a note
+  that missing keys are not proven absent.
+* `gptload_migration_preview` reports a truncated target inventory (name collisions
+  beyond the page are not detected), skips a group whose settings/models document cannot
+  be read with an explicit reason, and sets `versions_compatible` only when both sides are
+  verified releases; an unverified/missing version is "not established", not compatible.
+* `gptload_group_clone_preview` returns `RESPONSE_SHAPE` when the group models document
+  has no `items` member instead of silently planning an empty model list.
+* `gptload_operation_reconcile` reads the models document for `group_models_update`
+  (not the unrelated settings document) and never reports `verified` from a failed
+  readback. `gptload_doctor`/`gptload_connection_check` report absent `request_log`
+  counters as unknown, not as zero telemetry loss.
+* `gptload_model_price_get` states that its cost slots are decimal USD per token and
+  that reference counts are not request volume. `gptload_proxy_impact` states that the
+  upstream response has no per-id status, so an id with no references is indistinguishable
+  from an id that does not exist.
 * MCP resources (`capabilities`, `health`, `catalog`) are declared `application/json`.
   A document over 256 KiB is replaced by a valid JSON envelope
   (`truncated: true`, `error: resource_document_too_large`, byte counts); it is never

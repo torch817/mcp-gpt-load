@@ -139,7 +139,9 @@ func (a *API) proxyImpact(ctx context.Context, in ProxyImpactIn) (Envelope, erro
 		return Envelope{}, err
 	}
 	env.Provenance = "native_api+static_analysis"
-	env.Warnings = append(env.Warnings, "impact is a static reference scan; it is not a guarantee about future routing")
+	env.Warnings = append(env.Warnings,
+		"impact is a static reference scan; it is not a guarantee about future routing",
+		"the upstream impact response has no per-id status: an id with no references is indistinguishable from an id that does not exist, so verify ids with gptload_proxies_list before deleting")
 	return *env, nil
 }
 

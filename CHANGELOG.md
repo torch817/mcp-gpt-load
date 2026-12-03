@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+* Coverage repair for the 23 read-only carriers that had no read-contract row.
+  `gptload_log_get` labels a withheld request body; `gptload_collection_health` marks an
+  omitted usage `collection_health` member and does not silently ignore a half-supplied
+  window; `gptload_config_export`/`gptload_config_diff` name bounded or failed sections
+  (`section_errors`, `section_truncated`, per-section diff notes); `gptload_migration_preview`
+  reports a truncated target inventory, skips unreadable settings/models with a reason, and
+  no longer calls an unverified version pair "compatible"; `gptload_group_clone_preview`
+  rejects a models document without `items`; `gptload_operation_reconcile` reads the models
+  document for a models update instead of settings; `gptload_doctor`/`gptload_connection_check`
+  report absent telemetry counters as unknown, not zero; `gptload_model_price_get` states
+  USD-per-token units; `gptload_proxy_impact` states that unknown ids are indistinguishable
+  from unreferenced ids. Adds the missing `usage_report` requested-interval regression.
 * Read-contract repair across the collection, analytics, diagnosis and credential read
   carriers. Every page now states its coverage: logs derive completeness from
   `pagination` and mark cursor mode partial/truncated without a zeroed pagination object;
