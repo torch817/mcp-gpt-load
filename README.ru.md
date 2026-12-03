@@ -15,6 +15,7 @@
 [![Go 1.25+](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![MCP protocol](https://img.shields.io/badge/MCP%20protocol-2024--11--05%20%E2%80%A6%202025--11--25-blue)](docs/compatibility.md)
+[![GPT Load MCP on Glama](https://glama.ai/mcp/servers/torch817/mcp-gpt-load/badges/score.svg)](https://glama.ai/mcp/servers/torch817/mcp-gpt-load)
 [![status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange)](#модель-безопасности)
 
 > **Экспериментальный проект (pre-1.0).** Не production-ready; внешнего аудита
