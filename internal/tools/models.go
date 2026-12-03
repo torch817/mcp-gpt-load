@@ -186,11 +186,11 @@ func (a *API) clientCatalogUpdate(ctx context.Context, in ClientCatalogIn) (Enve
 	return *env, nil
 }
 
-// ModelProfileGetIn mirrors rc.67/rc.68 GET /models/profile, which requires
+// ModelProfileGetIn mirrors rc.67/rc.68/rc.69 GET /models/profile, which requires
 // exactly one model query parameter and answers with a single profile DTO.
 type ModelProfileGetIn struct {
 	InstanceID  string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
-	ClientModel string `json:"client_model" jsonschema:"required; the model whose profile is read (rc.67/rc.68 reject a request without exactly one model query)"`
+	ClientModel string `json:"client_model" jsonschema:"required; the model whose profile is read (rc.67/rc.68/rc.69 reject a request without exactly one model query)"`
 }
 
 func (a *API) modelProfileGet(ctx context.Context, in ModelProfileGetIn) (Envelope, error) {
@@ -267,7 +267,7 @@ func RegisterModels(s *mcp.Server, a *API) []string {
 	}, a.clientCatalogUpdate)
 	add(s, &mcp.Tool{
 		Name: "gptload_model_profile_get", Title: "Get a model profile",
-		Description: "Return the automatic/effective profile and overrides for one client model. The model is required: rc.67/rc.68 GET /models/profile rejects a request without exactly one model query.",
+		Description: "Return the automatic/effective profile and overrides for one client model. The model is required: rc.67/rc.68/rc.69 GET /models/profile rejects a request without exactly one model query.",
 		Annotations: readOnly(),
 	}, a.modelProfileGet)
 	add(s, &mcp.Tool{

@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+* Compatibility: accept GPT Load `2.0.0-rc.69` (`55b7f69b…`, 2026-12-03) as a third
+  audited release. `internal/control/http_routes.go` keeps sha256 `d9e69058…` and 93
+  route entries at rc.67/rc.68/rc.69, and the 66-file rc.68→rc.69 diff changes zero
+  non-test files under `internal/control/`. The one control-plane change is an additive
+  input: `https://` becomes a valid outbound proxy scheme for create/update/import and
+  every tool that can carry a proxy object; the default `:443` collapses, while a
+  path/query still returns `400 VALIDATION_FAILED`. No tool, DTO decoder, schema, error
+  code or idempotency rule changed, so the 116 tool names and the 93-route table stay
+  put. Version matching is still exact (plus non-empty `+build`); rc.70 and later,
+  `rc.69x`, `rc.69.1`, a bare `rc.69+` and any range or wildcard stay `unknown`, so
+  writes/probes/secrets remain blocked. Adds `docs/compatibility-runbook.md`, the
+  reproducible audit procedure: pinned release SHA, delta matrix, mandatory change
+  tests, CI gates, adapter allowlist evidence, read-only unknown policy and manual
+  release signoff.
+* Proxy input descriptions now state the release boundary for `https`
+  (`gptload_proxy_create`/`proxy_update` URL and `gptload_proxy_import` entries): it is
+  accepted by upstream rc.69+, while rc.67/rc.68 answer `400 VALIDATION_FAILED`. The
+  admin-callable count is corrected to 110 of 116 in `docs/security.md` and the
+  portable skill; the other six are `secret-operator` tools.
 * Coverage repair for the 23 read-only carriers that had no read-contract row.
   `gptload_log_get` labels a withheld request body; `gptload_collection_health` marks an
   omitted usage `collection_health` member and does not silently ignore a half-supplied
@@ -98,7 +117,8 @@
 * Compatibility: accept GPT Load `2.0.0-rc.68` as a second audited release
   (`eed3d7cb…`, 2026-11-27) alongside the transcribed rc.67 table. The control route
   table is byte-identical at both commits (93 routes), so this is an audit entry, not a
-  range: `2.0.0-rc.69` remains `unknown` and blocks writes/probes/secrets. `header_rules.default`
+  range: any release without its own entry (at that time including `2.0.0-rc.69`) is
+  `unknown` and blocks writes/probes/secrets. `header_rules.default`
   is forwarded verbatim (top-level allowlist) and covered by a contract test.
 * Tool discovery: remove the never-assigned `Envelope.report` field. Removing only that
   field measured 270,648 bytes (down from 993,159); additive journal output fields

@@ -3,6 +3,7 @@ package compat
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTableShape(t *testing.T) {
@@ -73,7 +74,9 @@ func TestClassifyVersion(t *testing.T) {
 		"2.0.0-rc.68":       VersionSupported,
 		"v2.0.0-rc.68":      VersionSupported,
 		"2.0.0-rc.68+dirty": VersionSupported,
-		"2.0.0-rc.69":       VersionUnknown,
+		"2.0.0-rc.69":       VersionSupported,
+		"v2.0.0-rc.69":      VersionSupported,
+		"2.0.0-rc.69+audit": VersionSupported,
 		"2.0.0-rc.68-extra": VersionUnknown,
 		"1.9.0":             VersionUnknown,
 		"2.0.0":             VersionUnknown,
@@ -85,39 +88,82 @@ func TestClassifyVersion(t *testing.T) {
 	}
 }
 
-// TestSupportedReleasesCarryAuditMetadata pins that accepting a second
-// upstream release is an audit entry, not a range: both releases are listed
-// with their commit, audit date and the evidence that the route table did not
-// move. rc.69 has no entry and stays blocked.
+// TestSupportedReleasesCarryAuditMetadata pins that accepting an upstream
+// release is an audit entry, not a range: every accepted release is listed
+// with its commit, audit date and the evidence that decided the audit. rc.69
+// is the newest entry; a later release still has no entry and stays blocked.
 func TestSupportedReleasesCarryAuditMetadata(t *testing.T) {
 	byVersion := map[string]ReleaseAudit{}
 	for _, r := range SupportedReleases {
 		byVersion[r.Version] = r
+		if strings.ContainsAny(r.Version, "*<>=~^") {
+			t.Fatalf("audit entry %q looks like a range or wildcard; acceptance is exact-match only", r.Version)
+		}
+		if len(r.Commit) != 40 {
+			t.Fatalf("%s commit %q is not a full 40-character SHA", r.Version, r.Commit)
+		}
+		if _, err := time.Parse("2006-01-02", r.AuditedAt); err != nil {
+			t.Fatalf("%s audit date %q is not a date: %v", r.Version, r.AuditedAt, err)
+		}
+		if !strings.Contains(r.Evidence, "http_routes.go") {
+			t.Fatalf("%s evidence must name the inspected route file: %q", r.Version, r.Evidence)
+		}
 	}
 	rc67, ok := byVersion["2.0.0-rc.67"]
 	if !ok {
 		t.Fatal("rc.67 audit entry is missing")
 	}
-	if rc67.Commit != "92571e687fd7ce31f5f3a7cdb667c26181bc2499" || rc67.AuditedAt == "" {
+	if rc67.Commit != "92571e687fd7ce31f5f3a7cdb667c26181bc2499" {
 		t.Fatalf("rc.67 metadata incomplete: %+v", rc67)
 	}
 	rc68, ok := byVersion["2.0.0-rc.68"]
 	if !ok {
 		t.Fatal("rc.68 audit entry is missing")
 	}
-	if rc68.Commit != "eed3d7cb2d7f7f07c7b5592ebcec69f679853076" || rc68.AuditedAt == "" {
+	if rc68.Commit != "eed3d7cb2d7f7f07c7b5592ebcec69f679853076" {
 		t.Fatalf("rc.68 metadata incomplete: %+v", rc68)
 	}
-	if !strings.Contains(rc68.Evidence, "http_routes.go") || !strings.Contains(rc68.Evidence, "header_rules.default") {
-		t.Fatalf("rc.68 evidence must name the identical route table and the additive surface: %q", rc68.Evidence)
+	if !strings.Contains(rc68.Evidence, "header_rules.default") {
+		t.Fatalf("rc.68 evidence must name the additive surface: %q", rc68.Evidence)
 	}
-	for _, supported := range SupportedVersions {
-		if supported == "2.0.0-rc.69" || supported == "v2.0.0-rc.69" {
-			t.Fatalf("rc.69 must not be accepted: %v", SupportedVersions)
+	rc69, ok := byVersion["2.0.0-rc.69"]
+	if !ok {
+		t.Fatal("rc.69 audit entry is missing")
+	}
+	if rc69.Commit != "55b7f69ba1c5ebda235cb80186dd881c78aa110f" || rc69.AuditedAt == "" {
+		t.Fatalf("rc.69 metadata incomplete: %+v", rc69)
+	}
+	for _, want := range []string{"d9e69058cc969574279a9159ac186c7679629fcc4e49aab5fd711a042e8d3426", "0 non-test control files", "https"} {
+		if !strings.Contains(rc69.Evidence, want) {
+			t.Fatalf("rc.69 evidence must state %q: %q", want, rc69.Evidence)
 		}
+	}
+	if len(SupportedReleases) != 3 {
+		t.Fatalf("expected exactly three audited releases, got %d: %v", len(SupportedReleases), SupportedVersions)
 	}
 	if Release != "2.0.0-rc.67" {
 		t.Fatalf("Release must stay the transcribed table release, got %s", Release)
+	}
+	if Count() != 93 {
+		t.Fatalf("route table must stay 93 entries, got %d", Count())
+	}
+}
+
+// TestFutureReleaseStaysBlocked is the fail-closed half of the gate: a version
+// after the newest audit entry, a near miss on that entry, and a range or
+// wildcard string are all unknown, so writes/probes/secrets stay refused.
+func TestFutureReleaseStaysBlocked(t *testing.T) {
+	for _, v := range []string{
+		"2.0.0-rc.70", "v2.0.0-rc.70", "2.0.0-rc.69.1", "2.0.0-rc.69x",
+		"2.0.0-rc.7", "2.0.0-rc.690", "2.0.0-rc.69+", "2.0.0-rc.70+dirty",
+		"2.0.0-rc.*", ">=2.0.0-rc.69", "^2.0.0", "latest", "*",
+	} {
+		if got := ClassifyVersion(v); got != VersionUnknown {
+			t.Errorf("ClassifyVersion(%q) = %s, want unknown", v, got)
+		}
+	}
+	if ClassifyVersion("") != VersionMissing {
+		t.Error("an empty version must stay missing, not supported")
 	}
 }
 

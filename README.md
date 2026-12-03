@@ -28,9 +28,10 @@ English · [Русский](README.ru.md)
 > a role or a delegation flag authorizes a posture, not a particular live write. Details
 > are in the safety model below.
 
-> **Supported upstream: GPT-Load `v2.0.0-rc.67` and `v2.0.0-rc.68`.** rc.68 is accepted
-> because its control route table is byte-identical (93 entries); the control-plane delta
-> is the additive `header_rules.default`. Any other version, including `rc.69`, is
+> **Supported upstream: GPT-Load `v2.0.0-rc.67`, `v2.0.0-rc.68` and `v2.0.0-rc.69`.**
+> rc.68 and rc.69 are accepted because their control route tables are byte-identical
+> (93 entries); the control-plane deltas are the additive `header_rules.default` and
+> `https` as an outbound proxy scheme. Any other version, including `rc.70`, is
 > read-only: writes, probes and secret operations fail with
 > `UPSTREAM_VERSION_UNVERIFIED`.
 
@@ -62,7 +63,7 @@ curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/SH
 sha256sum -c SHA256SUMS
 tar -xzf gpt-load-mcp_0.1.2_linux_amd64.tar.gz
 ./gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68)
+# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 The binary is static (`CGO_ENABLED=0`) and has no runtime dependencies. For other
@@ -77,7 +78,7 @@ git clone https://github.com/torch817/mcp-gpt-load.git
 cd mcp-gpt-load
 make build VERSION=0.1.2
 dist/gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68)
+# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 `make build` writes a static binary to `dist/gpt-load-mcp`; `VERSION` is also the default
@@ -457,12 +458,15 @@ complete safety control in this build.
 |---|---|---|
 | `v2.0.0-rc.67` (with or without the `v` prefix; build metadata after `+` is accepted) | `supported` | full surface, according to the configured role |
 | `v2.0.0-rc.68` (same `+` rule) | `supported` | full surface; accepted on an audit entry showing the control route table is byte-identical to rc.67 (93 routes) and that `header_rules.default` is additive |
-| anything else, including `v2.0.0-rc.69` | `unknown` | reads only; writes, probes and secret operations return `UPSTREAM_VERSION_UNVERIFIED` |
+| `v2.0.0-rc.69` (same `+` rule) | `supported` | full surface; same route table (93 routes, zero non-test control files changed) plus `https` as an outbound proxy scheme |
+| anything else, including `v2.0.0-rc.70`, `v2.0.0-rc.69x` and `v2.0.0-rc.69.1` | `unknown` | reads only; writes, probes and secret operations return `UPSTREAM_VERSION_UNVERIFIED` |
 
 The route table, DTO shapes and idempotency rules are pinned per release; a new upstream
 release requires a re-audit and a new entry in `compat.SupportedReleases`. There is no
-"assume latest" mode and no silent route probing. Exact coverage, internal-only routes and
-the honest gaps are in [docs/compatibility.md](docs/compatibility.md).
+"assume latest" mode, no wildcard and no silent route probing. Exact coverage,
+internal-only routes and the honest gaps are in
+[docs/compatibility.md](docs/compatibility.md); the reproducible audit procedure is
+[docs/compatibility-runbook.md](docs/compatibility-runbook.md).
 
 The code supports the full 116-tool surface under `secret-operator`, and `tests/stdio`
 exercises all six secret operations plus OAuth reachability against the fake API only.

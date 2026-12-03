@@ -4,8 +4,11 @@
 // tbphp/gpt-load v2.0.0-rc.67 (commit 92571e687fd7ce31f5f3a7cdb667c26181bc2499).
 // rc.68 (commit eed3d7cb2d7f7f07c7b5592ebcec69f679853076) is accepted on the
 // evidence that its control route table is byte-identical; it adds no route.
-// This is not an rc.67-only range: an upstream version without its own audit
-// entry blocks writes until a maintainer re-audits the table.
+// rc.69 (commit 55b7f69ba1c5ebda235cb80186dd881c78aa110f) is accepted on the
+// same route-table evidence plus one additive input (https as an outbound
+// proxy scheme); it adds no route either. This is not an rc.67-only range: an
+// upstream version without its own audit entry blocks writes until a
+// maintainer re-audits the table.
 package compat
 
 import (
@@ -46,6 +49,13 @@ var SupportedReleases = []ReleaseAudit{
 		AuditedAt: "2026-11-27",
 		Kind:      "additive",
 		Evidence:  "internal/control/http_routes.go sha256 d9e69058cc969574279a9159ac186c7679629fcc4e49aab5fd711a042e8d3426 identical to rc.67, 93 routes at both SHAs; header_rules.default additive on settings/group detail and accepted on writes",
+	},
+	{
+		Version:   "2.0.0-rc.69",
+		Commit:    "55b7f69ba1c5ebda235cb80186dd881c78aa110f",
+		AuditedAt: "2026-12-03",
+		Kind:      "additive",
+		Evidence:  "internal/control/http_routes.go sha256 d9e69058cc969574279a9159ac186c7679629fcc4e49aab5fd711a042e8d3426 identical to rc.67/rc.68, 93 routes at all three SHAs, 0 non-test control files changed; delta is https:// as an outbound proxy scheme (default :443 collapsed, path/query still rejected), image failover on explicit 429/503 and dependency/image bumps",
 	},
 }
 
@@ -388,9 +398,10 @@ func ClassifyVersion(version string) VersionStatus {
 		}
 	}
 	// Accept build metadata suffixes like "2.0.0-rc.67+dirty" only when the
-	// release prefix matches exactly.
+	// release prefix matches exactly and the metadata is non-empty. A bare "+"
+	// is not build metadata and stays unknown, as does any range or wildcard.
 	for _, supported := range SupportedVersions {
-		if strings.HasPrefix(v, supported+"+") {
+		if strings.HasPrefix(v, supported+"+") && len(v) > len(supported)+1 {
 			return VersionSupported
 		}
 	}

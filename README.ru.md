@@ -28,11 +28,11 @@
 > и approval-гейт MCP-клиента: роль или флаг делегирования задают режим, а не разрешение
 > на конкретную живую запись. Подробности — в разделе «Модель безопасности».
 
-> **Поддерживаемый upstream: GPT-Load `v2.0.0-rc.67` и `v2.0.0-rc.68`.** rc.68 принят,
-> потому что его control route table байт-в-байт совпадает с rc.67 (93 записи), а
-> отличие control-plane — аддитивный `header_rules.default`. Любая другая версия,
-> включая `rc.69`, работает только на чтение: записи, проверки и операции с секретами
-> возвращают `UPSTREAM_VERSION_UNVERIFIED`.
+> **Поддерживаемый upstream: GPT-Load `v2.0.0-rc.67`, `v2.0.0-rc.68` и `v2.0.0-rc.69`.**
+> rc.68 и rc.69 приняты, потому что их control route table байт-в-байт совпадает с rc.67
+> (93 записи); отличия control-plane — аддитивные `header_rules.default` и `https` как
+> схема outbound-прокси. Любая другая версия, включая `rc.70`, работает только на
+> чтение: записи, проверки и операции с секретами возвращают `UPSTREAM_VERSION_UNVERIFIED`.
 
 ## Для кого
 
@@ -63,7 +63,7 @@ curl -fL -O https://github.com/torch817/mcp-gpt-load/releases/download/v0.1.2/SH
 sha256sum -c SHA256SUMS
 tar -xzf gpt-load-mcp_0.1.2_linux_amd64.tar.gz
 ./gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68)
+# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 Бинарник статический (`CGO_ENABLED=0`) и не требует runtime-зависимостей. Для других
@@ -78,7 +78,7 @@ git clone https://github.com/torch817/mcp-gpt-load.git
 cd mcp-gpt-load
 make build VERSION=0.1.2
 dist/gpt-load-mcp version
-# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68)
+# gpt-load-mcp 0.1.2 (verified GPT Load release 2.0.0-rc.67; supported releases: 2.0.0-rc.67, 2.0.0-rc.68, 2.0.0-rc.69)
 ```
 
 `make build` собирает статический бинарник в `dist/gpt-load-mcp`; `VERSION` — также
@@ -469,12 +469,15 @@ reset credit.
 |---|---|---|
 | `v2.0.0-rc.67` (с префиксом `v` или без; build metadata после `+` принимается) | `supported` | полная поверхность в пределах настроенной роли |
 | `v2.0.0-rc.68` (то же правило `+`) | `supported` | полная поверхность; принят по audit-записи: control route table байт-в-байт совпадает с rc.67 (93 маршрута), `header_rules.default` аддитивен |
-| любой другой, включая `v2.0.0-rc.69` | `unknown` | только чтение; записи, внешние проверки и операции с секретами возвращают `UPSTREAM_VERSION_UNVERIFIED` |
+| `v2.0.0-rc.69` (то же правило `+`) | `supported` | полная поверхность; та же таблица (93 маршрута, ни одного изменённого non-test файла в `internal/control/`) плюс `https` как схема outbound-прокси |
+| любой другой, включая `v2.0.0-rc.70`, `v2.0.0-rc.69x` и `v2.0.0-rc.69.1` | `unknown` | только чтение; записи, внешние проверки и операции с секретами возвращают `UPSTREAM_VERSION_UNVERIFIED` |
 
 Таблица маршрутов, формы DTO и правила идемпотентности фиксируются на релиз; новый
 релиз upstream требует повторного аудита и новой записи в `compat.SupportedReleases`.
-Режима «всегда последняя версия» и тихого перебора маршрутов нет. Точное покрытие,
-internal-only маршруты и честные пробелы — в [docs/compatibility.md](docs/compatibility.md).
+Режима «всегда последняя версия», wildcard и тихого перебора маршрутов нет. Точное
+покрытие, internal-only маршруты и честные пробелы — в
+[docs/compatibility.md](docs/compatibility.md); воспроизводимая процедура аудита — в
+[docs/compatibility-runbook.md](docs/compatibility-runbook.md).
 
 Код поддерживает полную поверхность из 116 tools под `secret-operator`, а `tests/stdio`
 прогоняет все шесть secret-операций и доступность OAuth только на локальной заглушке API.

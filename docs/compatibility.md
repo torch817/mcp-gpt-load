@@ -1,4 +1,4 @@
-# Compatibility — GPT Load rc.67 / rc.68
+# Compatibility — GPT Load rc.67 / rc.68 / rc.69
 
 ## Pinned releases
 
@@ -9,7 +9,9 @@
 | Commit (transcribed table) | `92571e687fd7ce31f5f3a7cdb667c26181bc2499` |
 | Accepted additive release | `v2.0.0-rc.68` |
 | Commit (rc.68) | `eed3d7cb2d7f7f07c7b5592ebcec69f679853076` |
-| Control routes | 93 registered `controlRoute(` entries (one is the retired 404) at both SHAs |
+| Accepted additive release (latest) | `v2.0.0-rc.69` |
+| Commit (rc.69) | `55b7f69ba1c5ebda235cb80186dd881c78aa110f` |
+| Control routes | 93 registered `controlRoute(` entries (one is the retired 404) at all three SHAs |
 | Process routes | 1 unauthenticated `GET /health` |
 
 rc.68 is accepted because `internal/control/http_routes.go` is byte-identical to rc.67
@@ -21,6 +23,13 @@ from process config. Our settings allowlist is top-level only, so `header_rules.
 is forwarded verbatim; the read path preserves it because unknown fields survive in
 `data`. No local decoder blocks rc.68.
 
+rc.69 is accepted on the same evidence: `internal/control/http_routes.go` still has that
+sha256, still 93 route entries, and the 66-file rc.68→rc.69 diff contains **no non-test
+file under `internal/control/`** (the only file there is `proxies_routes_test.go`). The
+control-plane delta is one additive *input*: `https://` becomes a valid outbound proxy
+scheme. No route, DTO decoder, error code, idempotency rule, auth/scope or usage/quota
+payload moved. See [rc.69 additive surface](#rc69-additive-surface-https-outbound-proxies).
+
 Note on counts: `grep -c 'controlRoute(' internal/control/http_routes.go` returns 94
 because it also matches the `func controlRoute(` helper definition. The actual route
 entries are 93, one of which (`PUT /api/groups/:id`) is a registered 404. This server
@@ -29,9 +38,9 @@ therefore audits **93 control route entries** and refuses the retired one locall
 ## How compatibility is decided
 
 The server reads `GET /api/system/info` and compares `version` with the entries in
-`compat.SupportedReleases`: `2.0.0-rc.67` (the transcribed table) and `2.0.0-rc.68`
-(accepted on the identical-route evidence above). A `v` prefix and build metadata after
-`+` are accepted. Status is one of:
+`compat.SupportedReleases`: `2.0.0-rc.67` (the transcribed table), `2.0.0-rc.68` and
+`2.0.0-rc.69` (both accepted on the identical-route evidence above). A `v` prefix and
+non-empty build metadata after `+` are accepted. Status is one of:
 
 | Status | Behaviour |
 |---|---|
@@ -41,8 +50,11 @@ The server reads `GET /api/system/info` and compares `version` with the entries 
 
 The status is cached for 60 seconds per instance. There is no "assume latest" mode and
 no silent route probing: a new release requires a maintainer to add its own audit entry
-with its own evidence. `2.0.0-rc.69` is unknown and stays blocked; the rule is exact
-match (plus `+build`), not a prefix or range.
+with its own evidence. `2.0.0-rc.70` and later, a near miss such as `2.0.0-rc.69x` and
+`2.0.0-rc.69.1`, a bare `2.0.0-rc.69+` with no metadata, and any range or wildcard string
+are unknown and stay blocked; the rule is exact match (plus non-empty `+build`), not a
+prefix or range. The audit procedure that decides an entry is the
+[compatibility runbook](compatibility-runbook.md).
 
 ## Route coverage
 
@@ -178,6 +190,45 @@ the settings allowlist is top-level only, so no local validation strips or rejec
 `default`. Reads preserve it in `data` and in the settings fingerprint. Pinned by
 `internal/tools.TestSettingsForwardHeaderRulesDefault`; the control route table is
 unchanged at 93 entries; the tool set is 116 names (the 115 existing names plus the additive `gptload_subscription_quota`).
+
+## rc.69 additive surface: `https` outbound proxies
+
+rc.69 makes `https://` a valid **outbound proxy** scheme. It reaches
+`gptload_proxy_create`, `gptload_proxy_update`, `gptload_proxy_import` and every tool
+that can carry a proxy object (`gptload_group_create`, `gptload_group_settings_update`,
+`gptload_credential_update`, `gptload_credentials_import`, `gptload_models_discover`,
+`gptload_group_models_discover`, `gptload_auth_begin`/stage import,
+`gptload_settings_update` via `proxy_config`, and change-set steps).
+
+| Input | rc.67 / rc.68 upstream | rc.69 upstream |
+|---|---|---|
+| `http://proxy.example:8080` | accepted | accepted |
+| `https://proxy.example` | `400 VALIDATION_FAILED` | accepted |
+| `https://user:secret@proxy.example:8443` | `400` | accepted, password masked in `display_url` |
+| `HTTPS://PROXY.EXAMPLE:443/` | `400` | accepted, canonical `https://proxy.example` (default `:443` collapsed) |
+| `https://proxy.example/path` or `?x=1` | `400` | `400 VALIDATION_FAILED` (same code) |
+| `ftp://proxy.example` | `400` | `400` |
+
+`gptload_proxy_import` reports this per line: the same three-entry batch is
+`{imported:0, invalid_lines:[1,2,3]}` on rc.68 and `{imported:1, duplicates:1,
+invalid_lines:[3]}` on rc.69.
+
+This needs no local change beyond the version gate. The server already declared the
+scheme set (`jsonschema:"http|https|socks5"` on the proxy filter, `docs/security.md`
+lists `http|https|socks5|socks5h`, `Policy.CheckTarget` admits it), so rc.69 moves
+upstream *toward* the documented MCP contract. Destination policy still refuses
+metadata/private targets on an https proxy; nothing about the guard is relaxed. On
+rc.67/rc.68 an https proxy URL fails **upstream-side** with `400 VALIDATION_FAILED`, not
+locally with `TARGET_SCHEME`.
+
+Everything else in the release is outside the control contract: image-generation
+failover on explicit upstream 429/503, bifrost/CPA and web dependency bumps, an Alpine
+base-image refresh, and a client-catalog data value (`client_version`
+`0.171.0`→`0.173.0`, returned raw). Proxy credentials are redacted from subscription
+error summaries and an invalid proxy URL is no longer echoed in the process log; both
+are text-hygiene improvements on data this server already treats as quoted content.
+Pinned by `internal/tools.TestNewestAuditedReleaseReachesProxyWrite` and
+`TestUnlistedReleaseStillBlocksProxyWrite` against the in-process fake API.
 
 ## Priority normalization
 
@@ -323,7 +374,7 @@ field never means "complete":
   string-encoded `window_seconds`/`used_basis_points`, deriving the same fields with an
   explicit drift warning.
 * `gptload_model_profile_get` requires `client_model` and sends exactly one `model`
-  query. rc.67/rc.68 reject `GET /models/profile` without it.
+  query. rc.67/rc.68/rc.69 reject `GET /models/profile` without it.
 * `gptload_access_keys_list` no longer advertises `sort=rpm_peak_desc`: the classic
   `/access-keys` route rejects it (only `/modern/access-keys` accepts it).
 

@@ -8,7 +8,7 @@ cmd/gpt-load-mcp
 internal/tools  ── typed MCP tools, resources, prompts
         │
         ├── internal/contracts   route → tool binding, internal-only reasons
-        ├── internal/compat      rc.67 table + rc.68 audit entry, version classification
+        ├── internal/compat      rc.67 table + rc.68/rc.69 audit entries, version classification
         ├── internal/policy      roles, capabilities, destination policy
         ├── internal/analytics   usage math, reports
         ├── internal/operations  change sets, journal, reconciliation (internal/tools + journal)

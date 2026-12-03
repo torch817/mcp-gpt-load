@@ -56,7 +56,7 @@ type ProxySaveIn struct {
 	InstanceID string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	ProxyID    uint64 `json:"proxy_id,omitempty" jsonschema:"0 or omitted creates a new proxy; otherwise updates this id"`
 	Name       string `json:"name" jsonschema:"proxy display name"`
-	URL        string `json:"url" jsonschema:"proxy URL including scheme and optional userinfo; the URL is a credential"`
+	URL        string `json:"url" jsonschema:"proxy URL including scheme and optional userinfo; http|https|socks5, where https needs upstream rc.69+ (rc.67/rc.68 answer 400 VALIDATION_FAILED); the URL is a credential"`
 }
 
 func (a *API) proxySave(ctx context.Context, in ProxySaveIn) (Envelope, error) {
@@ -180,7 +180,7 @@ func (a *API) proxyBatch(ctx context.Context, in ProxyBatchIn) (Envelope, error)
 
 type ProxyImportIn struct {
 	InstanceID string `json:"instance_id,omitempty" jsonschema:"configured instance id"`
-	Entries    string `json:"entries" jsonschema:"newline-separated proxy URLs, at most 1000 lines"`
+	Entries    string `json:"entries" jsonschema:"newline-separated proxy URLs (http|https|socks5; https needs upstream rc.69+), at most 1000 lines"`
 }
 
 func (a *API) proxyImport(ctx context.Context, in ProxyImportIn) (Envelope, error) {

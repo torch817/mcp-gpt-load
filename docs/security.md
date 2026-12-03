@@ -133,7 +133,7 @@ for compaction.
 
 `observer < operator < admin < secret-operator`. Destructive operations are `admin`,
 secret operations are `secret-operator`. `admin` is the minimum full-management role and
-can call 109 of the 116 advertised tools; `secret-operator` reaches all 116, including
+can call 110 of the 116 advertised tools; `secret-operator` reaches all 116, including
 the six reveal/export/oauth-complete tools. The supported activation fixture is
 `examples/config.secret-operator.example.json`; the shipped host config remains `admin`
 until a separate node operation changes it. `operator` cannot delete objects, change
@@ -157,7 +157,9 @@ URLs that GPT Load will dial on our behalf (proxy URL, proxy test URL, group par
 that carry a base URL, auth stage proxy, group `proxy` objects and the rc.67 global
 settings `proxy_config`) are checked before the call:
 
-* schemes: `http`, `https`, `socks5`, `socks5h`;
+* schemes: `http`, `https`, `socks5`, `socks5h`. An `https` proxy URL is accepted by
+  this guard, but the upstream release must also accept it: rc.67/rc.68 answer
+  `400 VALIDATION_FAILED`, rc.69 and later accept it;
 * cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`,
   `metadata.google.internal`, with or without a trailing dot) are always denied;
 * loopback, private, link-local and unspecified addresses require an explicit

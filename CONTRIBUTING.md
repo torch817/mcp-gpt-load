@@ -8,7 +8,7 @@
   entry in the fake API if it touches upstream, and a test that proves the failure mode
   (denied role, partial result, timeout) — not only the happy path.
 * Never widen `SupportedVersions` to a prefix or a range. A new release needs its own
-  audit.
+  audit entry: follow [`docs/compatibility-runbook.md`](docs/compatibility-runbook.md).
 * Do not add a generic `raw_request` tool, shell execution, database access or an
   implicit background job.
 * Secrets never appear in fixtures, examples, logs or test output. Use synthetic values

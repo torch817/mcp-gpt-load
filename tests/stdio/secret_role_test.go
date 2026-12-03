@@ -62,7 +62,7 @@ func artifactIDFrom(t *testing.T, name string, out toolCallResult) string {
 
 func TestSecretOperatorReachesAll116WithOwnerOnlyArtifacts(t *testing.T) {
 	fake := fakeapi.New().Seed()
-	fake.Version = "2.0.0-rc.68"
+	fake.Version = "2.0.0-rc.69"
 	// Distinct synthetic values make the leak scans meaningful; the fixture's
 	// default placeholder is intentionally non-secret.
 	secretCredential := "synthetic-credential-8f2c1a"
