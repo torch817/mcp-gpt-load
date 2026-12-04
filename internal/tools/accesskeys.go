@@ -131,15 +131,15 @@ func (a *API) accessKeyCreate(ctx context.Context, in AccessKeyCreateIn) (Envelo
 type AccessKeyUpdateIn struct {
 	InstanceID       string            `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	ID               uint64            `json:"access_key_id" jsonschema:"access key id"`
-	Name             *string           `json:"name,omitempty"`
+	Name             *string           `json:"name,omitempty" jsonschema:"new access key name"`
 	Status           *string           `json:"status,omitempty" jsonschema:"active|disabled"`
-	Filters          *AccessKeyFilters `json:"filters,omitempty"`
-	RPMLimit         *int64            `json:"rpm_limit,omitempty"`
-	ConcurrencyLimit *int64            `json:"concurrency_limit,omitempty"`
-	CostLimitRules   []CostLimitRule   `json:"cost_limit_rules,omitempty"`
-	ExpiresAtMS      *int64            `json:"expires_at_ms,omitempty"`
+	Filters          *AccessKeyFilters `json:"filters,omitempty" jsonschema:"replacement allowlist filters; omit to leave the stored filters unchanged"`
+	RPMLimit         *int64            `json:"rpm_limit,omitempty" jsonschema:"requests-per-minute limit"`
+	ConcurrencyLimit *int64            `json:"concurrency_limit,omitempty" jsonschema:"concurrent request limit"`
+	CostLimitRules   []CostLimitRule   `json:"cost_limit_rules,omitempty" jsonschema:"replacement cost-limit rules; omit to leave unchanged (an empty list is ignored)"`
+	ExpiresAtMS      *int64            `json:"expires_at_ms,omitempty" jsonschema:"expiry as epoch milliseconds; mutually exclusive with clear_expiry"`
 	ClearExpiry      bool              `json:"clear_expiry,omitempty" jsonschema:"send expires_at_ms=null to remove the expiry"`
-	RecordBody       *bool             `json:"record_request_body,omitempty"`
+	RecordBody       *bool             `json:"record_request_body,omitempty" jsonschema:"record request bodies for this key (true|false)"`
 	IdempotencyKey   string            `json:"idempotency_key,omitempty" jsonschema:"optional UUID v4; required for safe retry"`
 }
 

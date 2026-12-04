@@ -1470,7 +1470,7 @@ func RegisterChanges(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_change_preview", Title: "Preview a change set",
 		Description: "Validate typed steps, record expected-before fingerprints and store one bounded plan. Credential shapes in any step body are refused; the plan store is capped and expired plans are retired.",
-		Annotations: readOnly(),
+		Annotations: mutating(false, false),
 	}, a.changePreview)
 	add(s, &mcp.Tool{
 		Name: "gptload_change_apply", Title: "Apply an approved plan",
@@ -1485,11 +1485,11 @@ func RegisterChanges(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_change_cancel", Title: "Cancel a plan",
 		Description: "Cancel a plan that has not executed any step. Cancellation is terminal and cannot race an apply.",
-		Annotations: readOnly(),
+		Annotations: mutating(false, true),
 	}, a.changeCancel)
 	add(s, &mcp.Tool{
 		Name: "gptload_operation_get", Title: "Operation journal",
-		Description: "Return the journal entries for one plan.",
+		Description: "Return the journal entries for exactly one plan_id or one mutation_id (supply exactly one). Use gptload_change_status for the derived plan status, or gptload_operation_reconcile to re-read affected resources and classify each step.",
 		Annotations: readOnly(),
 	}, a.operationGet)
 	add(s, &mcp.Tool{

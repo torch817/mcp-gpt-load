@@ -626,7 +626,7 @@ func RegisterReports(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_usage_report", Title: "Export a usage report",
 		Description: "Render a JSON/Markdown/CSV usage report with data-quality notes. The rendered document is returned in report_text for every format and persist setting, and stored as a redacted artifact when an artifact root exists.",
-		Annotations: readOnly(),
+		Annotations: mutating(false, false),
 	}, a.usageReport)
 	add(s, &mcp.Tool{
 		Name: "gptload_route_inspect", Title: "Inspect a route",

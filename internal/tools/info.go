@@ -679,12 +679,12 @@ func RegisterInfo(s *mcp.Server, a *API) []string {
 	}, a.collectionHealth)
 	add(s, &mcp.Tool{
 		Name: "gptload_home_dashboard", Title: "Home dashboard",
-		Description: "Return the authenticated /api/home dashboard payload.",
+		Description: "Return the authenticated /api/home dashboard payload. Its access_keys list is the active-only subset, not the full inventory: use gptload_access_keys_list for that, or gptload_home_statistics for top-5 rankings.",
 		Annotations: readOnly(),
 	}, a.homeDashboard)
 	add(s, &mcp.Tool{
 		Name: "gptload_home_statistics", Title: "Home statistics",
-		Description: "Return /api/home/statistics.",
+		Description: "Return /api/home/statistics: upstream top-5 rankings for the default 24h range, with no total or Other bucket. It is not a complete leaderboard; use gptload_usage_summary with an explicit window for exact totals, or gptload_home_dashboard for the dashboard payload.",
 		Annotations: readOnly(),
 	}, a.homeStatistics)
 	add(s, &mcp.Tool{

@@ -845,7 +845,7 @@ func RegisterClone(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_config_export", Title: "Export configuration snapshot",
 		Description: "Collect a redacted, bounded configuration snapshot into an artifact. Not a database backup; no secrets.",
-		Annotations: readOnly(),
+		Annotations: mutating(false, false),
 	}, a.configExport)
 	add(s, &mcp.Tool{
 		Name: "gptload_config_diff", Title: "Diff configuration",
@@ -865,7 +865,7 @@ func RegisterClone(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_group_clone_preview", Title: "Preview group clone",
 		Description: "Build a change plan that recreates a group's configuration under a new name. Credentials are never cloned.",
-		Annotations: readOnly(),
+		Annotations: mutating(false, false),
 	}, a.groupClonePreview)
 	add(s, &mcp.Tool{
 		Name: "gptload_group_clone_apply", Title: "Apply group clone",
@@ -875,7 +875,7 @@ func RegisterClone(s *mcp.Server, a *API) []string {
 	add(s, &mcp.Tool{
 		Name: "gptload_migration_preview", Title: "Preview cross-instance migration",
 		Description: "Plan group configuration migration between two configured instances with explicit skips and version checks.",
-		Annotations: readOnly(),
+		Annotations: mutating(false, false),
 	}, a.migrationPreview)
 	add(s, &mcp.Tool{
 		Name: "gptload_migration_apply", Title: "Apply migration plan",

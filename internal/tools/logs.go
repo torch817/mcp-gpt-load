@@ -56,22 +56,22 @@ type LogsListIn struct {
 	InstanceID       string  `json:"instance_id,omitempty" jsonschema:"configured instance id"`
 	FromMS           int64   `json:"from_ms,omitempty" jsonschema:"window start, epoch ms"`
 	ToMS             int64   `json:"to_ms,omitempty" jsonschema:"window end, epoch ms"`
-	GroupID          *uint64 `json:"group_id,omitempty"`
-	ChannelID        string  `json:"channel_id,omitempty"`
-	CredentialID     *uint64 `json:"credential_id,omitempty"`
-	ClientModel      string  `json:"client_model,omitempty"`
-	UpstreamModel    string  `json:"upstream_model,omitempty"`
-	AccessKeyID      *uint64 `json:"access_key_id,omitempty"`
+	GroupID          *uint64 `json:"group_id,omitempty" jsonschema:"filter by group id"`
+	ChannelID        string  `json:"channel_id,omitempty" jsonschema:"filter by channel id"`
+	CredentialID     *uint64 `json:"credential_id,omitempty" jsonschema:"filter by credential id"`
+	ClientModel      string  `json:"client_model,omitempty" jsonschema:"filter by client-requested model name"`
+	UpstreamModel    string  `json:"upstream_model,omitempty" jsonschema:"filter by upstream model name"`
+	AccessKeyID      *uint64 `json:"access_key_id,omitempty" jsonschema:"filter by access key id"`
 	Status           string  `json:"status,omitempty" jsonschema:"request status filter accepted by rc.67"`
-	Protocol         string  `json:"protocol,omitempty"`
-	Operation        string  `json:"operation,omitempty"`
-	Stream           string  `json:"stream,omitempty"`
-	RequestID        string  `json:"request_id,omitempty"`
-	FinalStatusCode  string  `json:"final_status_code,omitempty"`
-	FailureCategory  string  `json:"failure_category,omitempty"`
-	ErrorCode        string  `json:"error_code,omitempty"`
-	Page             int     `json:"page,omitempty"`
-	PageSize         int     `json:"page_size,omitempty"`
+	Protocol         string  `json:"protocol,omitempty" jsonschema:"filter by request protocol"`
+	Operation        string  `json:"operation,omitempty" jsonschema:"filter by operation"`
+	Stream           string  `json:"stream,omitempty" jsonschema:"filter by streaming flag (true|false)"`
+	RequestID        string  `json:"request_id,omitempty" jsonschema:"filter by exact upstream request id"`
+	FinalStatusCode  string  `json:"final_status_code,omitempty" jsonschema:"filter by final HTTP status code"`
+	FailureCategory  string  `json:"failure_category,omitempty" jsonschema:"filter by failure category"`
+	ErrorCode        string  `json:"error_code,omitempty" jsonschema:"filter by upstream error code"`
+	Page             int     `json:"page,omitempty" jsonschema:"page number; omit for cursor mode"`
+	PageSize         int     `json:"page_size,omitempty" jsonschema:"page size; capped at limits.max_page_size"`
 	OnlyWithFailures bool    `json:"only_failures,omitempty" jsonschema:"convenience: sets status=failure when status is empty"`
 }
 
